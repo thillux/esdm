@@ -195,9 +195,13 @@ static void esdm_cuse_shm_status_down(void)
 		return;
 	}
 
-	/* Wait and block until the SHM-Segment becomes available */
-	while (!esdm_cuse_shm_status_avail())
+	/*
+	 * No server status: nothing posts the semaphore, look again in a second
+	 */
+	if (!esdm_cuse_shm_status_avail()) {
 		nanosleep(&ts, NULL);
+		return;
+	}
 
 	/* The server is terminating, do not block any more */
 	if (atomic_load(&esdm_cuse_poll_thread_shutdown))
@@ -990,6 +994,30 @@ static uint32_t esdm_cuse_poll_remove_fh(uint64_t fh, bool notify)
 	return events;
 }
 
+/* The kernel device reads and writes fall back to - esdm_cuse_fallback() */
+static int esdm_cuse_fallback_fd = -1;
+static bool esdm_cuse_nonop_fallback = false;
+
+void esdm_cuse_fallback(int fallback_fd, bool nonop_fallback)
+{
+	esdm_cuse_fallback_fd = fallback_fd;
+	esdm_cuse_nonop_fallback = nonop_fallback;
+}
+
+/* What poll() reports for the kernel's device */
+static unsigned int esdm_cuse_fallback_pollmask(unsigned int events)
+{
+	int fd = esdm_test_fallback_fd(esdm_cuse_fallback_fd);
+	struct pollfd pfd = { .fd = fd, .events = (short)events };
+
+	/* Without one, reads and writes fail at once: they do not wait */
+	if (pfd.fd < 0)
+		return events;
+	if (poll(&pfd, 1, 0) <= 0)
+		return 0;
+	return (unsigned int)pfd.revents & events;
+}
+
 /* *suspend_gen, if given, receives the suspend generation the mask is of */
 static void esdm_cuse_get_pollmask(unsigned int *outmask,
 				   unsigned int *suspend_gen)
@@ -1009,10 +1037,19 @@ static void esdm_cuse_get_pollmask(unsigned int *outmask,
 	if (!esdm_cuse_shm_status)
 		return;
 
-	if (atomic_load(&esdm_cuse_shm_status->operational))
-		*outmask |= ESDM_POLL_READER;
-	if (atomic_load(&esdm_cuse_shm_status->need_entropy))
-		*outmask |= ESDM_POLL_WRITER;
+	if (!esdm_cuse_shm_status_avail()) {
+		/* No server status: poll() follows the kernel's device */
+		*outmask = esdm_cuse_fallback_pollmask(ESDM_POLL_READER |
+						       ESDM_POLL_WRITER);
+	} else {
+		if (atomic_load(&esdm_cuse_shm_status->operational))
+			*outmask |= ESDM_POLL_READER;
+		else if (esdm_cuse_nonop_fallback)
+			*outmask |=
+				esdm_cuse_fallback_pollmask(ESDM_POLL_READER);
+		if (atomic_load(&esdm_cuse_shm_status->need_entropy))
+			*outmask |= ESDM_POLL_WRITER;
+	}
 
 	/*
 	 * Simply wake the poller no matter what it waits for. The suspend
@@ -1060,6 +1097,13 @@ void esdm_cuse_poll(fuse_req_t req, struct fuse_file_info *fi,
 	mask = sysmask;
 	esdm_cuse_set_pollmask(fi->poll_events, &mask);
 	fuse_reply_poll(req, mask);
+
+	/*
+	 * Without a waiter the kernel sends no handle: do not replace the
+	 * registration of one that registered meanwhile.
+	 */
+	if (!ph)
+		return;
 
 	/* cleanup first, as we may have an interrupted poll/select */
 	mutex_w_lock(&esdm_cuse_ph_lock);
