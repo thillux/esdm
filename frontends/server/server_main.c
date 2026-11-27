@@ -572,6 +572,14 @@ static void install_term(void)
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGQUIT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
+
+	/*
+	 * esdm-server-signal-helper sends the suspend trigger to whoever the
+	 * PID file names, and its default action would end the server until
+	 * esdm_shm_status_init() installs the handler.
+	 */
+	sa.sa_handler = SIG_IGN;
+	sigaction(SIGUSR1, &sa, NULL);
 }
 
 static void create_pid_file(const char *pid_file)
@@ -758,10 +766,11 @@ int main(int argc, char *argv[])
 #endif
 	}
 
+	/* Before the PID file names this process, see install_term() */
+	install_term();
+
 	if (pidfile && strlen(pidfile))
 		create_pid_file(pidfile);
-
-	install_term();
 
 	/*
 	 * Fork into an isolating PID namespace (opt-in via --pid_namespace):
