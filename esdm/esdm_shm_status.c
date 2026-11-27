@@ -194,6 +194,12 @@ static void esdm_shm_status_set_suspend(void)
 	esdm_shm_wake_all();
 }
 
+/* Suspend notification from a thread, for the events esdm_es reports */
+void esdm_shm_status_suspend(void)
+{
+	esdm_shm_status_set_suspend();
+}
+
 static void esdm_shm_status_server_exit(void)
 {
 	/* The exit notification is the same as the suspend notification */
