@@ -737,8 +737,12 @@ void esdm_cuse_ioctl(int backend_fd, fuse_req_t req, unsigned long cmd,
 			esdm_cuse_raise_privilege_transient();
 			esdm_invoke(esdm_rpcc_rnd_add_to_ent_cnt_int(
 				ent_count_bits, req));
-			/* In case of an error, update the kernel */
-			if (ret) {
+			/*
+			 * In case of an error, update the kernel - not after
+			 * -ETIMEDOUT: the request reached the ESDM, which may
+			 * have credited it, and must not count twice.
+			 */
+			if (ret && ret != -ETIMEDOUT) {
 				if (backend_fd >= 0 &&
 				    ioctl(backend_fd, RNDADDTOENTCNT,
 					  &ent_count_bits) == -1)
@@ -796,8 +800,8 @@ void esdm_cuse_ioctl(int backend_fd, fuse_req_t req, unsigned long cmd,
 				(size_t)rpi->buf_size,
 				(uint32_t)rpi->entropy_count, req));
 
-			/* In case of an error, update the kernel */
-			if (ret) {
+			/* In case of an error, update the kernel, as above */
+			if (ret && ret != -ETIMEDOUT) {
 				if (backend_fd >= 0 &&
 				    ioctl(backend_fd, RNDADDENTROPY, rpi) == -1)
 					ret = -errno;
