@@ -1967,6 +1967,16 @@ static ssize_t esdm_drng_get(struct esdm_drng *drng, uint8_t *outbuf,
 			injected = esdm_drng_seed_es(drng, "regular", false);
 
 			/*
+			 * Like every DRNG, it serves only once fully seeded:
+			 * until then, each request tries the initial full seed
+			 * again.
+			 */
+			if (!atomic_load(&drng->initiated)) {
+				mutex_w_unlock(&drng->lock);
+				break;
+			}
+
+			/*
 			 * Output at most the fresh entropy less the 64 bits of
 			 * oversampling of SP800-90C 6.5.2 RBG3(RS), capped at
 			 * the security strength. Stop below a full byte:
