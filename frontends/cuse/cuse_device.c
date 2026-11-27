@@ -94,6 +94,11 @@ static void esdm_cuse_shm_status_close_shm(void)
 	}
 }
 
+/* The unit test attaches for writing, as it plays the server as well */
+#ifndef ESDM_CUSE_SHM_ATTACH_FLAGS
+#define ESDM_CUSE_SHM_ATTACH_FLAGS SHM_RDONLY
+#endif
+
 static int esdm_cuse_shm_status_create_shm(void)
 {
 	int esdm_cuse_shmid = -1;
@@ -106,38 +111,18 @@ static int esdm_cuse_shm_status_create_shm(void)
 				 S_IRUSR | S_IRGRP | S_IROTH);
 	create_shm = (errno == ENOENT) ? 1 : 0;
 
-	/* Check whether the SHM segment is stale */
-	if (esdm_cuse_shmid >= 0) {
-		struct shmid_ds buf;
-
-		if (shmctl(esdm_cuse_shmid, IPC_STAT, &buf) < 0) {
-			errsv = errno;
-			esdm_cuse_shm_status_close_shm();
-			if (esdm_cuse_shmid >= 0) {
-				shmctl(esdm_cuse_shmid, IPC_RMID, NULL);
-			}
-			return -errsv;
-		}
-
-		/*
-		 * Ownership is not enforced here: a client cannot know the
-		 * server's uid (it may run unprivileged), so rejecting on owner
-		 * would break legitimate cross-uid deployments and could strand
-		 * a client whose segment the server later re-creates. The server
-		 * evicts any foreign-owned segment on startup, which is the
-		 * authoritative defense against a planted status segment.
-		 */
-
-		/* SHM exists, but has no attachments -> stale */
-		if (buf.shm_nattch == 0) {
-			esdm_cuse_shm_status_close_shm();
-			if (esdm_cuse_shmid >= 0) {
-				shmctl(esdm_cuse_shmid, IPC_RMID, NULL);
-				esdm_cuse_shmid = -1;
-				create_shm = 1;
-			}
-		}
-	}
+	/*
+	 * An existing segment is used as found, never removed: one without
+	 * attachment may be the one a starting server is about to attach. The
+	 * server takes over a stale segment of its own.
+	 *
+	 * Ownership is not enforced here: a client cannot know the server's uid
+	 * (it may run unprivileged), so rejecting on owner would break
+	 * legitimate cross-uid deployments and could strand a client whose
+	 * segment the server later re-creates. The server evicts any
+	 * foreign-owned segment on startup, which is the authoritative defense
+	 * against a planted status segment.
+	 */
 
 	if (esdm_cuse_shmid < 0) {
 		if (create_shm) {
@@ -156,7 +141,8 @@ static int esdm_cuse_shm_status_create_shm(void)
 		}
 	}
 
-	tmp = shmat(esdm_cuse_shmid, NULL, 0);
+	/* Read-only: a defect here cannot change what the other readers see */
+	tmp = shmat(esdm_cuse_shmid, NULL, ESDM_CUSE_SHM_ATTACH_FLAGS);
 	if (tmp == (void *)-1) {
 		errsv = errno;
 		esdm_logger(LOGGER_ERR, LOGGER_C_CUSE,

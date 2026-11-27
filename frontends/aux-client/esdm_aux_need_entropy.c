@@ -74,42 +74,22 @@ static int esdm_cuse_shm_status_create_shm(void)
 				 S_IRUSR | S_IRGRP | S_IROTH);
 	create_shm = (errno == ENOENT) ? 1 : 0;
 
-	/* Check whether the SHM segment is stale */
-	if (esdm_cuse_shmid >= 0) {
-		struct shmid_ds buf;
-
-		if (shmctl(esdm_cuse_shmid, IPC_STAT, &buf) < 0) {
-			errsv = errno;
-			esdm_cuse_shm_status_close_shm();
-			if (esdm_cuse_shmid >= 0) {
-				shmctl(esdm_cuse_shmid, IPC_RMID, NULL);
-			}
-			return -errsv;
-		}
-
-		/*
-		 * Ownership is not enforced here: a client cannot know the
-		 * server's uid (it may run unprivileged), so rejecting on owner
-		 * would break legitimate cross-uid deployments and could strand
-		 * a client whose segment the server later re-creates. The primary
-		 * defense against a planted status segment is server-side: the
-		 * server evicts any foreign-owned segment when it (re)creates the
-		 * segment. Note this only covers segments planted before the
-		 * server runs its create path; a client that attaches while no
-		 * server is running has no way to authenticate the segment, so it
-		 * relies on the version gate and the server's eventual eviction.
-		 */
-
-		/* SHM exists, but has no attachments -> stale */
-		if (buf.shm_nattch == 0) {
-			esdm_cuse_shm_status_close_shm();
-			if (esdm_cuse_shmid >= 0) {
-				shmctl(esdm_cuse_shmid, IPC_RMID, NULL);
-				esdm_cuse_shmid = -1;
-				create_shm = 1;
-			}
-		}
-	}
+	/*
+	 * An existing segment is used as found, never removed: one without
+	 * attachment may be the one a starting server is about to attach. The
+	 * server takes over a stale segment of its own.
+	 *
+	 * Ownership is not enforced here: a client cannot know the server's
+	 * uid (it may run unprivileged), so rejecting on owner would break
+	 * legitimate cross-uid deployments and could strand a client whose
+	 * segment the server later re-creates. The primary defense against a
+	 * planted status segment is server-side: the server evicts any
+	 * foreign-owned segment when it (re)creates the segment. Note this only
+	 * covers segments planted before the server runs its create path; a
+	 * client that attaches while no server is running has no way to
+	 * authenticate the segment, so it relies on the version gate and the
+	 * server's eventual eviction.
+	 */
 
 	if (esdm_cuse_shmid < 0) {
 		if (create_shm) {
@@ -128,7 +108,8 @@ static int esdm_cuse_shm_status_create_shm(void)
 		}
 	}
 
-	tmp = shmat(esdm_cuse_shmid, NULL, 0);
+	/* Read-only: this side only reads the status */
+	tmp = shmat(esdm_cuse_shmid, NULL, SHM_RDONLY);
 	if (tmp == (void *)-1) {
 		errsv = errno;
 		esdm_logger(LOGGER_ERR, LOGGER_C_CUSE,
