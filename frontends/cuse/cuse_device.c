@@ -507,7 +507,6 @@ void esdm_cuse_read_internal(fuse_req_t req, size_t size, off_t off,
 	size_t read_bytes = 0;
 	unsigned int polls = 0;
 	ssize_t ret = 0;
-	bool wait;
 
 	(void)off;
 
@@ -535,7 +534,6 @@ void esdm_cuse_read_internal(fuse_req_t req, size_t size, off_t off,
 		get = esdm_rpcc_get_random_bytes_pr_noblock_int;
 	else if (get == esdm_rpcc_get_random_bytes_full_int)
 		get = esdm_rpcc_get_random_bytes_full_noblock_int;
-	wait = get != esdm_rpcc_get_random_bytes_int;
 
 	/*
 	 * fuse automatically chunks requests, e.g. for a 1MB read
@@ -550,14 +548,17 @@ void esdm_cuse_read_internal(fuse_req_t req, size_t size, off_t off,
 		esdm_cuse_unpriv_call_end();
 
 		/*
-		 * /dev/urandom: the ESDM is operational, but every DRNG awaits
-		 * its reseed - wait for that as /dev/random does.
+		 * Not operational yet (/dev/random) or every DRNG awaits its
+		 * reseed: wait. /dev/urandom keeps its getter, whose
+		 * -EOPNOTSUPP reads the kernel's device below.
 		 */
-		if (ret == -EAGAIN && !wait) {
-			get = esdm_rpcc_get_random_bytes_full_noblock_int;
-			wait = true;
-		}
 		if (ret == -EAGAIN) {
+			/* As the kernel's device, never wait with O_NONBLOCK */
+			if (fi->flags & O_NONBLOCK) {
+				if (read_bytes)
+					break;
+				goto out;
+			}
 			if (fuse_req_interrupted(req)) {
 				ret = -EINTR;
 				goto out;
@@ -597,8 +598,11 @@ void esdm_cuse_read_internal(fuse_req_t req, size_t size, off_t off,
 			goto out;
 		read_bytes += (size_t)ret;
 	}
-	/* The reply frees req, also when it fails: no second one below */
-	fuse_reply_buf(req, (const char *)tmpbuf_p, size);
+	/*
+	 * Short only with O_NONBLOCK. The reply frees req, also when it fails:
+	 * no second one below.
+	 */
+	fuse_reply_buf(req, (const char *)tmpbuf_p, read_bytes);
 	ret = 0;
 
 out:
