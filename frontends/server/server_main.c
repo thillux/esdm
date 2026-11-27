@@ -829,8 +829,18 @@ int main(int argc, char *argv[])
 	 * the root-owned sockets, SHM segment and semaphores - nor the PID
 	 * file - itself.
 	 */
-	if (pid_namespace)
-		CKINT(linux_isolate_namespace_prefork(supervisor_exit));
+	if (pid_namespace) {
+		/*
+		 * The daemon handles the termination signals of install_term()
+		 * and SIGUSR1, the suspend trigger. As namespace init it drops
+		 * the others, which unforwarded would kill the supervisor.
+		 */
+		int fwd_signals[LINUX_TERM_SIGNALS_MAX];
+		unsigned int nr_fwd_signals = linux_term_signals(fwd_signals);
+
+		CKINT(linux_isolate_namespace_prefork(
+			fwd_signals, nr_fwd_signals, supervisor_exit));
+	}
 
 	/*
 	 * The IPC cleanup at shutdown only succeeds with privileges retained,

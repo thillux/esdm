@@ -47,17 +47,66 @@ int linux_isolate_namespace_keep_mounts(void);
  * @return 1 if it does, 0 if not, < 0 where that cannot be told.
  */
 int linux_task_has_cap_sys_admin(pid_t pid);
+/* Room for every signal linux_term_signals() returns */
+#define LINUX_TERM_SIGNALS_MAX 64
+
+/**
+ * @brief The asynchronous signals that terminate a process by default.
+ *
+ * What a daemon handles to shut down cleanly and its PID namespace supervisor
+ * forwards. Not the synchronous faults, which a handler returning would only
+ * raise again, nor SIGPIPE, the control mechanism of Protobuf-C-RPC.
+ *
+ * @param [out] sigs Array of LINUX_TERM_SIGNALS_MAX entries to fill.
+ *
+ * @return Number of signals written.
+ */
+unsigned int linux_term_signals(int *sigs);
+
 /**
  * @brief Fork the daemon into an isolating PID namespace.
  *
  * The calling process becomes a pure supervisor that forwards signals and
  * mirrors the daemon's exit status; only the child returns from this call.
  *
+ * @param [in] fwd_signals Signals the supervisor forwards to the daemon -
+ *	       every signal the daemon handles. The daemon must install its
+ *	       handlers before this call: the kernel drops a signal sent from
+ *	       outside to a PID namespace init without a handler for it. If
+ *	       the supervisor is killed, the daemon receives SIGTERM, the
+ *	       parent-death signal. A change of its user or group ID clears
+ *	       that: see linux_pidns_arm_parent_death() and
+ *	       linux_pidns_watch_supervisor().
+ * @param [in] nr_fwd_signals Number of entries in fwd_signals.
  * @param [in] supervisor_exit_cb Optional callback (may be NULL) the
  *	       supervisor invokes - with its retained privileges - after the
  *	       daemon terminated and before it exits itself.
  */
-int linux_isolate_namespace_prefork(void (*supervisor_exit_cb)(void));
+int linux_isolate_namespace_prefork(const int *fwd_signals,
+				    unsigned int nr_fwd_signals,
+				    void (*supervisor_exit_cb)(void));
+/**
+ * @brief Have the kernel send SIGTERM when the PID namespace supervisor ends.
+ *
+ * linux_isolate_namespace_prefork() arms the signal once; a no-op without
+ * supervisor. Call again after a change of the user or group ID, which clears
+ * the setting in every thread, from a thread that lives as long as the daemon:
+ * the setting ends with the thread that made it. If the supervisor ended
+ * already, the daemon signals itself. As namespace init it receives SIGTERM
+ * only with a handler installed.
+ */
+void linux_pidns_arm_parent_death(void);
+/**
+ * @brief Wait for the PID namespace supervisor to end, then send SIGTERM to
+ *	  the calling process.
+ *
+ * For a thread of a daemon that changes its user or group ID while it serves,
+ * in which the parent-death signal does not stay armed. Blocks in poll(2), a
+ * cancellation point.
+ *
+ * @return 0 once the supervisor ended, -ENOENT without a supervisor.
+ */
+int linux_pidns_watch_supervisor(void);
 int linux_personalization_string(char **ptr, size_t *length);
 
 #ifdef __cplusplus

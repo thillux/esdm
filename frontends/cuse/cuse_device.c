@@ -179,10 +179,15 @@ static atomic_bool esdm_cuse_poll_checker_ready = false;
 /*
  * Active FUSE session, published by main_common() while the session loop runs.
  * The termination signal handler reads it to request a clean loop exit via the
- * async-signal-safe fuse_session_exit(). volatile so the handler sees the
- * current value; pointer-sized loads/stores are atomic on supported platforms.
+ * async-signal-safe fuse_session_exit().
+ *
+ * The handler may run on another thread than main. Both are atomic, and each
+ * side stores its own before it loads the other's, so a signal next to the
+ * publication is seen by one of the two.
  */
-static struct fuse_session *volatile esdm_cuse_session;
+static _Atomic(struct fuse_session *) esdm_cuse_session;
+/* A termination signal arrived before the session was published */
+static atomic_int esdm_cuse_exit_requested;
 static sem_t *esdm_cuse_semid = SEM_FAILED;
 static const char *esdm_sem_name = NULL;
 
@@ -289,7 +294,7 @@ static void esdm_cuse_term(void)
 /* terminate the daemon cleanly */
 static void esdm_cuse_sig_handler(int sig)
 {
-	struct fuse_session *se = esdm_cuse_session;
+	struct fuse_session *se;
 
 	(void)sig;
 
@@ -302,28 +307,24 @@ static void esdm_cuse_sig_handler(int sig)
 	 * async-signal-safe and several could self-deadlock against an
 	 * interrupted worker (e.g. holding the malloc arena or a mutex).
 	 */
+	atomic_store(&esdm_cuse_exit_requested, 1);
+	se = atomic_load(&esdm_cuse_session);
 	if (se)
 		fuse_session_exit(se);
 }
 
+/*
+ * Only the asynchronous termination signals of linux_term_signals() get the
+ * graceful handler: it makes the FUSE loop return so teardown (incl.
+ * bind-unmount) runs in normal context. Synchronous fault signals keep their
+ * default disposition: a handler that returns would loop on the faulting
+ * instruction, and teardown from a fault context is unsafe.
+ */
 static int esdm_cuse_install_sig_handler(void)
 {
-	/*
-	 * Only asynchronous termination signals get the graceful handler: it
-	 * makes the FUSE loop return so teardown (incl. bind-unmount) runs in
-	 * normal context. Synchronous fault signals (SIGSEGV/SIGBUS/SIGILL/
-	 * SIGFPE/SIGABRT/SIGSYS/SIGTRAP) are deliberately left at their default
-	 * disposition - a "set flag and return" handler would loop forever on
-	 * the faulting instruction, and running teardown from a fault context is
-	 * unsafe; a core dump is more useful there.
-	 */
-	static const int term_signals[] = {
-		SIGHUP,	  SIGINT,  SIGQUIT,   SIGTERM, SIGALRM,
-		SIGIO,	  SIGPOLL, SIGPROF,   SIGPWR,  SIGUSR1,
-		SIGUSR2,  SIGVTALRM, SIGXCPU, SIGXFSZ,
-	};
+	int term_signals[LINUX_TERM_SIGNALS_MAX];
+	unsigned int i, nr_term_signals = linux_term_signals(term_signals);
 	struct sigaction sa;
-	size_t i;
 
 	esdm_logger(LOGGER_DEBUG, LOGGER_C_CUSE,
 		    "Install termination signal handler\n");
@@ -340,7 +341,7 @@ static int esdm_cuse_install_sig_handler(void)
 	 */
 	sa.sa_flags = 0;
 
-	for (i = 0; i < sizeof(term_signals) / sizeof(term_signals[0]); i++)
+	for (i = 0; i < nr_term_signals; i++)
 		sigaction(term_signals[i], &sa, NULL);
 
 	return 0;
@@ -1414,6 +1415,22 @@ static int esdm_cuse_session_loop(struct fuse_session *se)
 #endif
 }
 
+/*
+ * Every change of the effective user ID - at the start and around each
+ * privileged ioctl - clears the parent-death signal in all threads, so it
+ * cannot stay armed. This thread waits for the end of the PID namespace
+ * supervisor instead and then sends SIGTERM to the process.
+ */
+static void *esdm_cuse_supervisor_watch(void *unused)
+{
+	(void)unused;
+
+	pthread_setname_np(pthread_self(), "ESDM cuse_supv");
+	linux_pidns_watch_supervisor();
+
+	return NULL;
+}
+
 int main_common(const char *_devname, const char *target, const char *semname,
 		const struct cuse_lowlevel_ops *clop, int argc, char **argv)
 {
@@ -1501,9 +1518,17 @@ int main_common(const char *_devname, const char *target, const char *semname,
 	CKINT_LOG(esdm_rpcc_init_priv_service(esdm_cuse_interrupt),
 		  "Initialization of dispatcher failed\n");
 
+	/* A PID namespace init only receives signals it has a handler for */
+	esdm_cuse_install_sig_handler();
+
 	/* Enter PID namespace (opt-in via --pid_namespace) */
-	if (param.pid_namespace)
-		CKINT(linux_isolate_namespace_prefork(NULL));
+	if (param.pid_namespace) {
+		int fwd_signals[LINUX_TERM_SIGNALS_MAX];
+		unsigned int nr_fwd_signals = linux_term_signals(fwd_signals);
+
+		CKINT(linux_isolate_namespace_prefork(fwd_signals,
+						      nr_fwd_signals, NULL));
+	}
 
 	/*
 	 * Before any thread exists, as unshare() moves the calling thread
@@ -1517,6 +1542,15 @@ int main_common(const char *_devname, const char *target, const char *semname,
 	/* One thread group */
 	CKINT(thread_init(1));
 
+	/*
+	 * Until the first change of the user ID the parent-death signal of the
+	 * prefork is armed, so no end of the supervisor goes unnoticed.
+	 */
+	if (param.pid_namespace)
+		CKINT_LOG(thread_start_detached(esdm_cuse_supervisor_watch,
+						NULL),
+			  "Starting supervisor watch thread failed: %d\n", ret);
+
 	esdm_sem_name = semname;
 
 	memset(&ci, 0, sizeof(ci));
@@ -1525,8 +1559,6 @@ int main_common(const char *_devname, const char *target, const char *semname,
 	ci.dev_info_argc = 1;
 	ci.dev_info_argv = dev_info_argv;
 	ci.flags = CUSE_UNRESTRICTED_IOCTL;
-
-	esdm_cuse_install_sig_handler();
 
 	/*
 	 * Open-code cuse_lowlevel_main() so the session handle is reachable by
@@ -1543,14 +1575,16 @@ int main_common(const char *_devname, const char *target, const char *semname,
 		if (se == NULL) {
 			ret = 1;
 		} else {
-			esdm_cuse_session = se;
+			atomic_store(&esdm_cuse_session, se);
+			if (atomic_load(&esdm_cuse_exit_requested))
+				fuse_session_exit(se);
 
 			if (multithreaded)
 				ret = esdm_cuse_session_loop(se);
 			else
 				ret = fuse_session_loop(se);
 
-			esdm_cuse_session = NULL;
+			atomic_store(&esdm_cuse_session, NULL);
 			cuse_lowlevel_teardown(se);
 			ret = ret ? 1 : 0;
 		}
