@@ -1455,10 +1455,11 @@ static int esdm_rpcc_claim_service(esdm_rpc_client_connection_t *rpc_conn_p,
 	return 0;
 }
 
+/* @abstime: CLOCK_MONOTONIC bound of the wait for a busy connection, or NULL */
 static int esdm_rpcc_get_service(
 	_Atomic(esdm_rpc_client_connection_t *) *rpc_conn_array_ptr,
 	uint32_t *num_conn_ptr, esdm_rpc_client_connection_t **ret_rpc_conn,
-	void *int_data)
+	void *int_data, const struct timespec *abstime)
 {
 	esdm_rpc_client_connection_t *rpc_conn_array, *rpc_conn_p;
 	uint32_t node, num_conn;
@@ -1525,8 +1526,17 @@ static int esdm_rpcc_get_service(
 	atomic_fetch_add(&rpc_conn_p->waiters, 1);
 	mutex_reader_unlock(&esdm_rpcc_conn_lock);
 
-	mutex_w_lock(&rpc_conn_p->ref_cnt);
-	ret = esdm_rpcc_claim_service(rpc_conn_p, ret_rpc_conn, int_data);
+	if (!abstime) {
+		mutex_w_lock(&rpc_conn_p->ref_cnt);
+		ret = esdm_rpcc_claim_service(rpc_conn_p, ret_rpc_conn,
+					      int_data);
+	} else if (!mutex_w_timedlock(&rpc_conn_p->ref_cnt, abstime)) {
+		ret = esdm_rpcc_claim_service(rpc_conn_p, ret_rpc_conn,
+					      int_data);
+	} else {
+		*ret_rpc_conn = NULL;
+		ret = -ETIMEDOUT;
+	}
 
 	/* Last access - the connection may be torn down right after */
 	atomic_fetch_sub(&rpc_conn_p->waiters, 1);
@@ -1559,7 +1569,16 @@ int esdm_rpcc_get_unpriv_service(esdm_rpc_client_connection_t **rpc_conn,
 				 void *int_data)
 {
 	return esdm_rpcc_get_service(&unpriv_rpc_conn, &unpriv_rpc_conn_num,
-				     rpc_conn, int_data);
+				     rpc_conn, int_data, NULL);
+}
+
+/* Documented with its declaration in esdm_rpc_client_internal.h */
+int esdm_rpcc_get_unpriv_service_timed(esdm_rpc_client_connection_t **rpc_conn,
+				       void *int_data,
+				       const struct timespec *abstime)
+{
+	return esdm_rpcc_get_service(&unpriv_rpc_conn, &unpriv_rpc_conn_num,
+				     rpc_conn, int_data, abstime);
 }
 
 DSO_PUBLIC
@@ -1606,7 +1625,7 @@ int esdm_rpcc_get_priv_service(esdm_rpc_client_connection_t **rpc_conn,
 			       void *int_data)
 {
 	return esdm_rpcc_get_service(&priv_rpc_conn, &priv_rpc_conn_num,
-				     rpc_conn, int_data);
+				     rpc_conn, int_data, NULL);
 }
 
 DSO_PUBLIC
