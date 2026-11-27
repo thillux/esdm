@@ -1375,6 +1375,36 @@ static int esdm_cuse_process_arg(void *data, const char *arg, int key,
 	}
 }
 
+/*
+ * Worker threads libfuse may start. A read waiting for the ESDM holds its
+ * worker, so with the default of libfuse 3.12, 10, as many blocking readers
+ * stall every other request, interrupts and privileged ioctls included. Workers
+ * start on demand; idle ones beyond ESDM_CUSE_IDLE_THREADS end again.
+ */
+#define ESDM_CUSE_MAX_THREADS 1024
+#define ESDM_CUSE_IDLE_THREADS 10
+
+static int esdm_cuse_session_loop(struct fuse_session *se)
+{
+#ifdef ESDM_FUSE_LOOP_CONFIG
+	struct fuse_loop_config *cfg = fuse_loop_cfg_create();
+	int ret;
+
+	if (!cfg)
+		return -ENOMEM;
+
+	fuse_loop_cfg_set_max_threads(cfg, ESDM_CUSE_MAX_THREADS);
+	fuse_loop_cfg_set_idle_threads(cfg, ESDM_CUSE_IDLE_THREADS);
+	ret = fuse_session_loop_mt(se, cfg);
+	fuse_loop_cfg_destroy(cfg);
+
+	return ret;
+#else
+	/* Before 3.12, libfuse starts a worker whenever none is idle */
+	return fuse_session_loop_mt(se, 0);
+#endif
+}
+
 int main_common(const char *_devname, const char *target, const char *semname,
 		const struct cuse_lowlevel_ops *clop, int argc, char **argv)
 {
@@ -1507,7 +1537,7 @@ int main_common(const char *_devname, const char *target, const char *semname,
 			esdm_cuse_session = se;
 
 			if (multithreaded)
-				ret = fuse_session_loop_mt(se, 0);
+				ret = esdm_cuse_session_loop(se);
 			else
 				ret = fuse_session_loop(se);
 
