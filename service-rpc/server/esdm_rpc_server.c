@@ -730,6 +730,31 @@ static void esdm_rpcs_close_conn(struct esdm_rpcs_worker *worker,
 }
 
 /*
+ * Close a connection the idle timer found unused for an interval.
+ *
+ * The client may write a request until the descriptor is closed; closed with
+ * it, the request is lost, and the client does not resend one that must not
+ * run twice. Hence the read side is shut down first: a later write fails with
+ * EPIPE and the client reconnects, while what it wrote before stays readable
+ * and is served. A poll() or read() before the close() would leave the gap.
+ */
+static void esdm_rpcs_close_idle_conn(struct esdm_rpcs_worker *worker,
+				      struct esdm_rpcs_connection *rpc_conn)
+{
+	/*
+	 * Serve what was written before the shutdown, possibly several
+	 * pipelined requests. The loop ends with the EOF, which
+	 * esdm_rpcs_process() refuses, or with an undeliverable reply.
+	 */
+	if (!shutdown(rpc_conn->child_fd, SHUT_RD)) {
+		while (!esdm_rpcs_read(rpc_conn))
+			;
+	}
+
+	esdm_rpcs_close_conn(worker, rpc_conn, " after timeout");
+}
+
+/*
  * Accept one connection.
  *
  * @return 0 if the worker goes on (connection taken, turned away, another
@@ -877,6 +902,13 @@ static int esdm_rpcs_handler(void *args)
 
 	/* cleanup timer */
 	tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+	if (tfd < 0) {
+		ret = -errno;
+		esdm_logger(LOGGER_ERR, LOGGER_C_RPC,
+			    "Unable to create cleanup timer: %s\n",
+			    strerror(-ret));
+		goto out;
+	}
 	struct itimerspec its = {
 		.it_interval = {
 			.tv_sec = ESDM_RPC_IDLE_TIMEOUT_USEC / 1000000,
@@ -1030,8 +1062,8 @@ static int esdm_rpcs_handler(void *args)
 			{
 				if (esdm_time_after(&timeout_threshold,
 						    &tmp1->last_used)) {
-					esdm_rpcs_close_conn(&worker, tmp1,
-							     " after timeout");
+					esdm_rpcs_close_idle_conn(&worker,
+								  tmp1);
 				}
 			}
 		}
