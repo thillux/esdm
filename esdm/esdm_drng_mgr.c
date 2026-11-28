@@ -410,6 +410,12 @@ static int esdm_drng_mgr_check_forked(void)
 	return -EOPNOTSUPP;
 }
 
+/* esdm_fini() is final - see esdm_finalized(): no output call is served */
+static int esdm_drng_mgr_check_finalized(void)
+{
+	return atomic_load(&esdm_drng_mgr_terminate) ? -EOPNOTSUPP : 0;
+}
+
 int esdm_drng_mgr_initialize(void)
 {
 	int ret;
@@ -2073,9 +2079,17 @@ static ssize_t esdm_drng_get(struct esdm_drng *drng, uint8_t *outbuf,
 			injected = esdm_drng_seed_es(drng, "regular", false);
 
 			/*
-			 * Like every DRNG, it serves only once fully seeded:
-			 * until then, each request tries the initial full seed
-			 * again.
+			 * esdm_fini() released the state meanwhile: not the
+			 * lack of fresh entropy checked below.
+			 */
+			if (!drng->drng) {
+				mutex_w_unlock(&drng->lock);
+				return processed ? processed : -EOPNOTSUPP;
+			}
+
+			/*
+			 * Serves only once fully seeded: until then, each
+			 * request tries the initial full seed again.
 			 */
 			if (!atomic_load(&drng->initiated)) {
 				mutex_w_unlock(&drng->lock);
@@ -2272,6 +2286,8 @@ static ssize_t esdm_drng_get_sleep(uint8_t *outbuf, size_t outbuflen, bool pr,
 	uint32_t j;
 
 	ret = esdm_drng_mgr_check_forked();
+	if (!ret)
+		ret = esdm_drng_mgr_check_finalized();
 	if (ret)
 		return ret;
 
@@ -2458,6 +2474,9 @@ static int esdm_drng_sleep_while_not_all_nodes_seeded(unsigned int nonblock)
 	if (esdm_selftest_crypto_failed())
 		return -EOPNOTSUPP;
 
+	if (esdm_drng_mgr_check_finalized())
+		return -EOPNOTSUPP;
+
 	if (nonblock) {
 		esdm_drng_try_seed();
 		return esdm_pool_all_nodes_seeded_get() ? 0 : -EAGAIN;
@@ -2470,6 +2489,9 @@ static int esdm_drng_sleep_while_not_all_nodes_seeded(unsigned int nonblock)
 			  esdm_pool_all_nodes_seeded_get() ||
 				  atomic_load(&esdm_drng_mgr_terminate) ||
 				  esdm_selftest_crypto_failed());
+	/* A wait that esdm_fini() ended is not one a seeding ended */
+	if (esdm_drng_mgr_check_finalized())
+		return -EOPNOTSUPP;
 	return esdm_selftest_crypto_failed() ? -EOPNOTSUPP : 0;
 }
 
@@ -2479,7 +2501,7 @@ static int esdm_drng_sleep_while_nonoperational(unsigned int nonblock)
 		return -EOPNOTSUPP;
 
 	/* See esdm_drng_sleep_while_not_all_nodes_seeded() */
-	if (esdm_selftest_crypto_failed())
+	if (esdm_selftest_crypto_failed() || esdm_drng_mgr_check_finalized())
 		return -EOPNOTSUPP;
 
 	if (nonblock) {
@@ -2494,6 +2516,9 @@ static int esdm_drng_sleep_while_nonoperational(unsigned int nonblock)
 			  esdm_state_operational() ||
 				  atomic_load(&esdm_drng_mgr_terminate) ||
 				  esdm_selftest_crypto_failed());
+	/* A wait that esdm_fini() ended is not one a seeding ended */
+	if (esdm_drng_mgr_check_finalized())
+		return -EOPNOTSUPP;
 	return esdm_selftest_crypto_failed() ? -EOPNOTSUPP : 0;
 }
 
@@ -2513,7 +2538,7 @@ ssize_t esdm_get_seed(uint64_t *buf, size_t nbytes,
 	if (nbytes < sizeof(buflen))
 		return -EINVAL;
 
-	if (esdm_drng_mgr_check_forked())
+	if (esdm_drng_mgr_check_forked() || esdm_drng_mgr_check_finalized())
 		return -EOPNOTSUPP;
 
 	/* Write buffer size into first word */
@@ -2586,10 +2611,10 @@ ssize_t esdm_get_seed(uint64_t *buf, size_t nbytes,
 	}
 
 	/*
-	 * The collection may have waited for entropy: a self test failing
-	 * meanwhile holds the seed back as well, wiped.
+	 * A self test failing or esdm_fini() during the collection, which may
+	 * have waited for entropy, holds the seed back, wiped.
 	 */
-	if (!esdm_selftest_crypto_passed()) {
+	if (!esdm_selftest_crypto_passed() || esdm_drng_mgr_check_finalized()) {
 		memset_secure(eb, 0, sizeof(*eb));
 		ret = -EOPNOTSUPP;
 		goto out;
@@ -2608,7 +2633,10 @@ ssize_t esdm_get_random_bytes_pr(uint8_t *buf, size_t nbytes)
 {
 	ssize_t ret;
 
-	esdm_drng_sleep_while_nonoperational(0);
+	/* A wait not ended by the seeding ended for good: no data follows */
+	ret = esdm_drng_sleep_while_nonoperational(0);
+	if (ret)
+		return ret;
 
 	/*
 	 * We only allow one call in flight which is a precaution that
@@ -2689,8 +2717,11 @@ ssize_t esdm_get_random_bytes_full(uint8_t *buf, size_t nbytes)
 			return done ? (ssize_t)done : ret;
 
 		done += (size_t)ret;
-		if (done >= nbytes || atomic_load(&esdm_drng_mgr_terminate))
+		if (done >= nbytes)
 			return (ssize_t)done;
+		/* esdm_fini() ended the request: what it got, or the error */
+		if (esdm_drng_mgr_check_finalized())
+			return done ? (ssize_t)done : -EOPNOTSUPP;
 	}
 }
 
