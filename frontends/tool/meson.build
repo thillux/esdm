@@ -1,5 +1,6 @@
 esdm_tool_src = [
 	'tool_main.c',
+	'backend_rpc.c',
 	'common.c',
 	'stress_delay.c',
 	'stress_process.c',
