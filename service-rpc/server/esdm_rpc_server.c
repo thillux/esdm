@@ -1864,10 +1864,9 @@ void esdm_rpc_server_cleanup(void)
 #endif
 
 	/*
-	 * The EGD socket is always created by the server itself - there is no
-	 * socket activation for it - so it is not subject to the systemd check
-	 * above. The --keep_ipc request is still honored: it is evaluated for
-	 * all IPC objects at the top of this function.
+	 * esdm_egd_server_cleanup() decides per EGD socket and leaves one of
+	 * systemd in place, so it is called outside of the check above;
+	 * --keep_ipc is evaluated at the top of this function.
 	 */
 	esdm_egd_server_cleanup();
 
