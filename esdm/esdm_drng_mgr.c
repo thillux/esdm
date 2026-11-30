@@ -855,6 +855,7 @@ static uint32_t esdm_drng_seed_es(struct esdm_drng *drng,
 	uint32_t requested_bits, collected_entropy = 0, injected_entropy = 0;
 	unsigned int i, reset_generation;
 	bool seeded = false, reached = false, stale = false, progress = false;
+	bool failed = false;
 	bool pr = (drng == &esdm_drng_pr);
 	bool do_full_init =
 		(drng == &esdm_drng_pr && !atomic_load(&drng->initiated)) ||
@@ -966,15 +967,17 @@ static uint32_t esdm_drng_seed_es(struct esdm_drng *drng,
 			seeded = true;
 			injected_entropy += pass_entropy;
 			reached = fully_seeded;
-		} else if (!stale) {
-			/*
-			 * What a failed injection collected is not in the DRNG:
-			 * it must not count towards the next injection.
-			 */
-			collected_entropy -= pass_entropy;
-			for_each_esdm_es (i)
-				collected_seedbuf.entropy_es[i].e_bits -=
-					seedbuf.entropy_es[i].e_bits;
+		} else {
+			/* Ends the seeding - see the loop condition */
+			failed = true;
+
+			/* Not in the DRNG, so not counted */
+			if (!stale) {
+				collected_entropy -= pass_entropy;
+				for_each_esdm_es (i)
+					collected_seedbuf.entropy_es[i].e_bits -=
+						seedbuf.entropy_es[i].e_bits;
+			}
 		}
 		if (lock)
 			mutex_w_unlock(&drng->lock);
@@ -985,8 +988,10 @@ static uint32_t esdm_drng_seed_es(struct esdm_drng *drng,
 	 * entropy, keep doing it until we reached fully seeded level for
 	 * at least one DRNG. This operation is not continued if the
 	 * ES do not deliver entropy such that we cannot reach the fully seeded
-	 * level - see esdm_fully_seeded_progress(). The DRNG then stays as it
-	 * is, and the next seeding tries again.
+	 * level - see esdm_fully_seeded_progress() - nor after a failed
+	 * injection, which would otherwise take one collection after the other
+	 * from the ES and lose each. The next seeding tries again; a failed
+	 * injection left the reseed forced, see esdm_drng_inject().
 	 *
 	 * The emergency reseeding implies that the consecutively injected
 	 * entropy can be added up. This is applicable due to the fact that
@@ -997,7 +1002,7 @@ static uint32_t esdm_drng_seed_es(struct esdm_drng *drng,
 	 * the DRNG is fully seeded: a forced reseed of a fully seeded DRNG adds
 	 * up collections the same way - see esdm_drng_reseed_seed_locked().
 	 */
-	} while (forced && !reached && progress &&
+	} while (forced && !reached && progress && !failed &&
 		 !atomic_load(&esdm_drng_mgr_terminate) &&
 		 !esdm_selftest_crypto_failed());
 
