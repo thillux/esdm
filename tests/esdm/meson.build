@@ -294,6 +294,33 @@ if get_option('esdm-server').enabled()
 		timeout: 120,
 		suite: 'core')
 
+	esdm_shm_sem_owner_test = executable(
+		'esdm_shm_sem_owner_test',
+		[ esdm_ipc_ns, 'esdm_shm_sem_owner_test.c' ],
+		include_directories: include_dirs_server,
+		link_with: esdm_static_lib,
+		dependencies: dependencies_server,
+	)
+
+	test('ESDM status semaphore with a wide mode',
+		esdm_shm_sem_owner_test,
+		suite: 'core')
+	# Need root and a second user ID; skipped (77) without. The first
+	# plants a status segment of the mode 0600 as well, the second one of
+	# the mode 0666.
+	test('ESDM status semaphores of another user',
+		esdm_shm_sem_owner_test,
+		args: [ 'other-user' ],
+		suite: 'core')
+	test('ESDM status segment of another user with a wide mode',
+		esdm_shm_sem_owner_test,
+		args: [ 'other-user-wide' ],
+		suite: 'core')
+	test('ESDM status segment that cannot be removed',
+		esdm_shm_sem_owner_test,
+		args: [ 'unremovable' ],
+		suite: 'core')
+
 	esdm_fini_output_test = executable(
 		'esdm_fini_output_test',
 		[ esdm_ipc_ns, 'esdm_fini_output_test.c' ],
