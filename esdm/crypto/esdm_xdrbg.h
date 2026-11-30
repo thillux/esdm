@@ -74,6 +74,29 @@ extern "C" {
 /* Size of the state V, which is the most entropy a pool holds */
 #define ESDM_XDRBG_V_SIZE 64
 
+/*
+ * Security strength of the XDRBG-256 in bits: the most one
+ * esdm_xdrbg_extract() of a pool emits and is credited with. A DRBG serving
+ * as conditioning component outputs no more per reseed (FIPS 140-3 IG D.K
+ * resolution 5) and has full entropy up to that length only (resolution 19).
+ */
+#define ESDM_XDRBG_SECURITY_STRENGTH_BITS 256
+
+/*
+ * Entropy in bits the extractions of a pool deliver for @ent_bits bits it
+ * collected: each credits at most the security strength and spends @osr_bits
+ * on top, the SP800-90C oversampling of a conditioning component (or 0).
+ */
+static inline uint32_t esdm_xdrbg_extractable_bits(uint32_t ent_bits,
+						   uint32_t osr_bits)
+{
+	uint32_t block_bits = ESDM_XDRBG_SECURITY_STRENGTH_BITS + osr_bits;
+	uint32_t rest_bits = ent_bits % block_bits;
+
+	return ent_bits / block_bits * ESDM_XDRBG_SECURITY_STRENGTH_BITS +
+	       ((rest_bits >= osr_bits) ? rest_bits - osr_bits : 0);
+}
+
 /* The XDRBG encodes the length of alpha in a byte along with n */
 #define ESDM_XDRBG_MAX_ALPHA 84
 
