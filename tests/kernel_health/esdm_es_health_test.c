@@ -25,9 +25,11 @@
  * user space against shim/esdm_kernel_shim.h with the oversampling rate
  * ESDM_ES_OSR this file is compiled with. The test drives it through the
  * interface the module uses - esdm_health_test() per time stamp,
- * esdm_sp80090b_startup_complete_es() for the gate of the output - and
- * observes what the health tests do beyond their verdict through what they
- * call: esdm_reset_state() and the messages for the kernel log.
+ * esdm_sp80090b_startup_complete_es() for the gate of the output,
+ * esdm_health_state() for the state the IOCTLs ESDM_IRQ_HEALTH and
+ * ESDM_SCHED_HEALTH report - and observes what the health tests do beyond
+ * their verdict through what they call: esdm_reset_state() and the messages
+ * for the kernel log.
  *
  * Expected values, none of them taken from esdm_health.c:
  *
@@ -47,7 +49,11 @@
  * sources (esdm/es_ebpf/esdm_es_ebpf_health.bpf.h, tested on its own by
  * tests/es/es_ebpf_health_seq_test.c), configured with the same cutoffs: the
  * two implementations must agree on the verdict, the number of failures and
- * the state of the start-up test after each of them.
+ * the state of the start-up test after each of them, up to and including a
+ * permanent failure. After it they differ by design: the kernel module drops
+ * every further time stamp of the entropy source and its start-up test does
+ * not pass again, while the eBPF program goes on testing and reports the
+ * failure in a flag, on which the ESDM server stops crediting the source.
  *
  * Each case runs in a process of its own, as the state of the health tests
  * is static to esdm_health.c and starts as the module has it when loaded.
@@ -143,6 +149,8 @@ struct test_seen {
 
 static struct test_seen seen[esdm_int_es_last];
 static unsigned int seen_disabled_warning, seen_unknown;
+/* esdm_health_disable() was called */
+static bool test_disabled_tests;
 
 void esdm_reset_state(enum esdm_internal_es es)
 {
@@ -204,6 +212,11 @@ static bool ebpf_compare = true;
 
 /* The verdict on a stuck time stamp with fips=1, see test_stuck() */
 static enum esdm_health_res stuck_res = esdm_health_fail_drop;
+/*
+ * The verdict on a time stamp of a healthy source: esdm_health_fail_drop
+ * after a permanent failure, see test_permanent()
+ */
+static enum esdm_health_res good_res = esdm_health_pass;
 
 static uint64_t last_ts[esdm_int_es_last];
 
@@ -228,13 +241,43 @@ static unsigned int test_failures(enum esdm_internal_es es)
 	       seen[es].permanent_failure + seen[es].panic;
 }
 
+/*
+ * The state reported to the ESDM (esdm_es_ioctl.h) against what the messages
+ * and the gate of the output say: every failure that was logged is counted,
+ * a permanent failure stays, the tests are disabled without fips=1 and after
+ * esdm_health_disable(), and a start-up test that has not passed is the one
+ * after a failure once a failure was counted.
+ */
+static void check_state(enum esdm_internal_es es)
+{
+	u32 failures = U32_MAX, exp;
+	u32 state = esdm_health_state(es, &failures);
+
+	if (seen[es].permanent_failure || seen[es].panic)
+		exp = ESDM_ES_HEALTH_PERMANENT_FAILURE;
+	else if (!fips_enabled || test_disabled_tests)
+		exp = ESDM_ES_HEALTH_DISABLED;
+	else if (esdm_sp80090b_startup_complete_es(es))
+		exp = ESDM_ES_HEALTH_OPERATIONAL;
+	else if (test_failures(es))
+		exp = ESDM_ES_HEALTH_FAILURE;
+	else
+		exp = ESDM_ES_HEALTH_STARTUP;
+
+	CHECK_EQ(state, exp);
+	CHECK_EQ(failures, test_failures(es));
+}
+
 static enum esdm_health_res feed(enum esdm_internal_es es, uint64_t ts)
 {
+	/* The comparison ends with the permanent failure, see above */
+	bool permanent = seen[es].permanent_failure || seen[es].panic;
 	enum esdm_health_res res = esdm_health_test(ts, es);
 
 	last_ts[es] = ts;
+	check_state(es);
 
-	if (ebpf_compare) {
+	if (ebpf_compare && !permanent) {
 		uint32_t ebpf_stuck = esdm_ebpf_health_test(&ebpf[es], ts);
 
 		CHECK_EQ(ebpf_stuck, res != esdm_health_pass);
@@ -267,7 +310,8 @@ static uint64_t prng(void)
 /*
  * @n time stamps of a healthy source: the upper bits advance by a random
  * step of up to 40 bits, so that no derivative is zero, the four low bits
- * are @nib. Every one of them must pass the stuck test.
+ * are @nib. Every one of them must pass the stuck test, unless the entropy
+ * source failed permanently before (good_res).
  */
 static void feed_good(enum esdm_internal_es es, unsigned int n, int nib)
 {
@@ -284,7 +328,7 @@ static void feed_good(enum esdm_internal_es es, unsigned int n, int nib)
 			low = ((uint64_t)(-2 - nib) + 1 + prng() % 15) & 15;
 
 		upper += 1 + (prng() >> 24);
-		CHECK_EQ(feed(es, upper << 4 | low), esdm_health_pass);
+		CHECK_EQ(feed(es, upper << 4 | low), good_res);
 	}
 }
 
@@ -425,10 +469,10 @@ static void test_stuck_no_fips(enum esdm_internal_es es)
  * oversampling rate of 17.
  *
  * From an oversampling rate of 18 on, the RCT does not fail on this source
- * at all: the APT fails permanently with value 512 of each window, before
- * the 30 * ESDM_ES_OSR repetitions are reached, and the permanent failure
- * restarts the count of the RCT. sec:90b-45 states that the RCT fails with
- * certainty; it is a test that does, and earlier.
+ * at all: the APT fails permanently with value 512 of the first window,
+ * before the 30 * ESDM_ES_OSR repetitions are reached, and the permanent
+ * failure ends the testing of the entropy source. sec:90b-45 states that the
+ * RCT fails with certainty; it is a test that does, and earlier.
  */
 static void test_constant(enum esdm_internal_es es)
 {
@@ -453,7 +497,7 @@ static void test_constant(enum esdm_internal_es es)
 	EXPECT(es, false, .resets = 1, .permanent_failure = 1);
 	for (i = 0; i < TEST_APT_WINDOW; i++)
 		CHECK_EQ(feed(es, 0x1234567), esdm_health_fail_drop);
-	EXPECT(es, false, .resets = 1, .permanent_failure = 2);
+	EXPECT(es, false, .resets = 1, .permanent_failure = 1);
 }
 
 /*
@@ -503,45 +547,56 @@ static unsigned int rct_startup_permanent(enum esdm_internal_es es,
 }
 
 /*
- * After a permanent failure without the module parameter
- * esdm_panic_on_permanent_health_failure, the entropy source resumes by
- * itself (sec:90b-43-2): the APT window restarts, and the start-up test
- * passes with healthy sample 512 + 1024 after the failure and not before.
+ * After a permanent failure the entropy source delivers nothing until the
+ * module is loaded again (SP800-90B section 4.3 requirement 2, sec:90b-43-2),
+ * with and without the module parameter
+ * esdm_panic_on_permanent_health_failure: every further time stamp of the
+ * entropy source is dropped, whether stuck or healthy, however many follow,
+ * so that the start-up test does not pass again. Nothing is reset, counted or
+ * reported any more. The other entropy source is not affected.
+ *
+ * @seen_es what the health tests did up to and including the failure
  */
-static void test_rct_permanent_recovery(enum esdm_internal_es es)
+static void test_permanent(enum esdm_internal_es es, struct test_seen seen_es)
+{
+	enum esdm_internal_es other =
+		es == esdm_int_es_irq ? esdm_int_es_sched : esdm_int_es_irq;
+	unsigned int i;
+
+	CHECK(seen_es.permanent_failure == 1, "no permanent failure");
+	CHECK(!memcmp(&seen[es], &seen_es, sizeof(seen_es)),
+	      "state at the permanent failure");
+
+	/* The source stays in the failure: the tests do not count again */
+	for (i = 0; i < TEST_RCT_PERM + TEST_APT_WINDOW; i++)
+		CHECK_EQ(feed(es, last_ts[es]), esdm_health_fail_drop);
+	EXPECT(other, false, 0);
+
+	/* The source operates correctly again: more than a start-up test */
+	good_res = esdm_health_fail_drop;
+	feed_good(es, 2 * TEST_RESTART_SAMPLES, NIB_ANY);
+	good_res = esdm_health_pass;
+
+	CHECK(!esdm_sp80090b_startup_complete_es(es), "output not gated");
+	CHECK(!esdm_sp80090b_compliant(es), "SP800-90B compliance");
+	CHECK(!memcmp(&seen[es], &seen_es, sizeof(seen_es)),
+	      "events processed after a permanent failure");
+
+	feed_startup(other);
+	EXPECT(other, true, .startup_done = 1);
+	CHECK(!esdm_sp80090b_startup_complete_es(es), "output not gated");
+}
+
+/* A permanent failure of the RCT is sticky */
+static void test_rct_permanent_sticky(enum esdm_internal_es es)
 {
 	unsigned int resets = rct_startup_permanent(es, false);
 
-	feed_good(es, TEST_RESTART_SAMPLES - 1, NIB_ANY);
-	EXPECT(es, false, .resets = resets + 1,
-	       .startup_failure = TEST_RCT_PERM - TEST_RCT,
-	       .permanent_failure = 1);
-	feed_good(es, 1, NIB_ANY);
-	EXPECT(es, true, .resets = resets + 1, .startup_done = 1,
-	       .startup_failure = TEST_RCT_PERM - TEST_RCT,
-	       .permanent_failure = 1);
-}
-
-/*
- * A permanent failure restarts the counting of the RCT (sec:90b-43-2): a
- * source that stays stuck fails again after TEST_RCT further time stamps,
- * permanently after TEST_RCT_PERM.
- */
-static void test_rct_permanent_recount(enum esdm_internal_es es)
-{
-	rct_startup_permanent(es, false);
-
-	feed_ramp(es, TEST_RCT - 1);
-	CHECK_EQ(seen[es].startup_failure, TEST_RCT_PERM - TEST_RCT);
-	CHECK_EQ(seen[es].permanent_failure, 1);
-	feed_ramp(es, 1);
-	CHECK_EQ(seen[es].startup_failure, TEST_RCT_PERM - TEST_RCT + 1);
-	feed_ramp(es, TEST_RCT_PERM - TEST_RCT - 1);
-	CHECK_EQ(seen[es].startup_failure, 2 * (TEST_RCT_PERM - TEST_RCT));
-	CHECK_EQ(seen[es].permanent_failure, 1);
-	feed_ramp(es, 1);
-	CHECK_EQ(seen[es].permanent_failure, 2);
-	CHECK(!esdm_sp80090b_startup_complete_es(es), "output not gated");
+	test_permanent(es, (struct test_seen){
+				   .resets = resets,
+				   .startup_failure = TEST_RCT_PERM - TEST_RCT,
+				   .permanent_failure = 1,
+			   });
 }
 
 /*
@@ -632,8 +687,7 @@ static void feed_apt_window(enum esdm_internal_es es, unsigned int nib,
  * (esdm_health_pass, checked by feed_good()): the reset and the gate of the
  * output keep them from being used.
  *
- * The permanent failure restarts the window: the start-up test passes with
- * healthy sample 512 + 1024 after it and not before.
+ * The permanent failure is sticky, see test_permanent().
  */
 static void test_apt_runtime(enum esdm_internal_es es)
 {
@@ -663,14 +717,13 @@ static void test_apt_runtime(enum esdm_internal_es es)
 	       .runtime_failure = intermittent, .startup_failure = further,
 	       .permanent_failure = 1);
 
-	feed_good(es, TEST_RESTART_SAMPLES - 1, NIB_ANY);
-	EXPECT(es, false, .resets = 2, .startup_done = 1,
-	       .runtime_failure = intermittent, .startup_failure = further,
-	       .permanent_failure = 1);
-	feed_good(es, 1, NIB_ANY);
-	EXPECT(es, true, .resets = 2, .startup_done = 2,
-	       .runtime_failure = intermittent, .startup_failure = further,
-	       .permanent_failure = 1);
+	test_permanent(es, (struct test_seen){
+				   .resets = 1,
+				   .startup_done = 1,
+				   .runtime_failure = intermittent,
+				   .startup_failure = further,
+				   .permanent_failure = 1,
+			   });
 }
 
 /*
@@ -711,35 +764,30 @@ static void test_apt_startup_pass(enum esdm_internal_es es)
 /*
  * The APT during the start-up test: a first window at the cutoff fails it
  * and does not count. The start-up test passes with the 1024 samples that
- * follow the window, and after a permanent failure, which restarts the
- * window, with the 512 + 1024 samples that follow the failure.
+ * follow the window. From an oversampling rate of 15 on the failure is the
+ * permanent one, which is sticky, see test_permanent().
  */
 static void test_apt_startup_fail(enum esdm_internal_es es)
 {
-	bool intermittent = TEST_APT < TEST_APT_PERM;
-	unsigned int needed =
-		intermittent ? TEST_STARTUP_SAMPLES : TEST_RESTART_SAMPLES;
-
 	feed_good(es, TEST_APT - 1, 6);
 	EXPECT(es, false, 0);
+	feed_good(es, 1, 6);
 
-	if (intermittent) {
-		feed_good(es, 1, 6);
-		EXPECT(es, false, .resets = 1, .startup_failure = 1);
-		feed_good(es, TEST_APT_WINDOW - TEST_APT, NIB_NOT(6));
-		EXPECT(es, false, .resets = 2, .startup_failure = 1);
-	} else {
-		feed_good(es, 1, 6);
-		EXPECT(es, false, .resets = 1, .permanent_failure = 1);
+	if (TEST_APT == TEST_APT_PERM) {
+		test_permanent(es,
+			       (struct test_seen){ .resets = 1,
+						   .permanent_failure = 1 });
+		return;
 	}
 
-	feed_good(es, needed - 1, NIB_ANY);
-	EXPECT(es, false, .resets = 2, .startup_failure = intermittent,
-	       .permanent_failure = !intermittent);
+	EXPECT(es, false, .resets = 1, .startup_failure = 1);
+	feed_good(es, TEST_APT_WINDOW - TEST_APT, NIB_NOT(6));
+	EXPECT(es, false, .resets = 2, .startup_failure = 1);
+
+	feed_good(es, TEST_STARTUP_SAMPLES - 1, NIB_ANY);
+	EXPECT(es, false, .resets = 2, .startup_failure = 1);
 	feed_good(es, 1, NIB_ANY);
-	EXPECT(es, true, .resets = 2, .startup_done = 1,
-	       .startup_failure = intermittent,
-	       .permanent_failure = !intermittent);
+	EXPECT(es, true, .resets = 2, .startup_done = 1, .startup_failure = 1);
 }
 
 /*
@@ -793,6 +841,50 @@ static void test_independent(enum esdm_internal_es es)
 }
 
 /*
+ * The state the module reports to the ESDM with ESDM_IRQ_HEALTH and
+ * ESDM_SCHED_HEALTH, through the states of an entropy source: the start-up
+ * test, operation, a failure at runtime with the start-up test it restarts,
+ * operation again with the failure still counted, and the permanent failure,
+ * which stays. check_state() asserts the state after every time stamp of
+ * every case; this case states the sequence.
+ */
+static void test_health_state(enum esdm_internal_es es)
+{
+	u32 failures;
+
+	CHECK_EQ(esdm_health_state(es, &failures), ESDM_ES_HEALTH_STARTUP);
+	CHECK_EQ(failures, 0);
+	feed_good(es, TEST_STARTUP_SAMPLES - 1, NIB_ANY);
+	CHECK_EQ(esdm_health_state(es, &failures), ESDM_ES_HEALTH_STARTUP);
+	feed_good(es, 1, NIB_ANY);
+	CHECK_EQ(esdm_health_state(es, &failures), ESDM_ES_HEALTH_OPERATIONAL);
+	CHECK_EQ(failures, 0);
+
+	/* The RCT at its cutoff */
+	feed_ramp_start(es);
+	feed_ramp(es, TEST_RCT);
+	CHECK_EQ(esdm_health_state(es, &failures), ESDM_ES_HEALTH_FAILURE);
+	CHECK_EQ(failures, 1);
+
+	feed_good(es, TEST_RESTART_SAMPLES, NIB_ANY);
+	CHECK_EQ(esdm_health_state(es, &failures), ESDM_ES_HEALTH_OPERATIONAL);
+	CHECK_EQ(failures, 1);
+
+	/* Up to its permanent cutoff: a failure with every time stamp */
+	feed_ramp_start(es);
+	feed_ramp(es, TEST_RCT_PERM);
+	CHECK_EQ(esdm_health_state(es, &failures),
+		 ESDM_ES_HEALTH_PERMANENT_FAILURE);
+	CHECK_EQ(failures, 1 + TEST_RCT_PERM - TEST_RCT + 1);
+
+	good_res = esdm_health_fail_drop;
+	feed_good(es, TEST_RESTART_SAMPLES, NIB_ANY);
+	CHECK_EQ(esdm_health_state(es, &failures),
+		 ESDM_ES_HEALTH_PERMANENT_FAILURE);
+	CHECK_EQ(failures, 1 + TEST_RCT_PERM - TEST_RCT + 1);
+}
+
+/*
  * esdm_health_disable(), which the module calls for a timer found too coarse:
  * no test runs any more, the stuck test included, and the start-up test
  * counts as passed. With fips=1 the kernel log is told that the module is not
@@ -804,6 +896,7 @@ static void test_disabled(enum esdm_internal_es es)
 
 	ebpf_compare = false;
 	esdm_health_disable();
+	test_disabled_tests = true;
 	CHECK_EQ(seen_disabled_warning, 1);
 
 	CHECK(esdm_sp80090b_startup_complete_es(es), "output gated");
@@ -886,8 +979,7 @@ static const struct test_case {
 	{ "stuck test without fips=1", test_stuck_no_fips },
 	{ "stuck test in 32 bits", test_stuck_32bit },
 	{ "constant time stamp", test_constant },
-	{ "RCT permanent failure, recovery", test_rct_permanent_recovery },
-	{ "RCT permanent failure, recount", test_rct_permanent_recount },
+	{ "RCT permanent failure, sticky", test_rct_permanent_sticky },
 	{ "RCT permanent failure, panic", test_rct_permanent_panic },
 	{ "RCT at runtime", test_rct_runtime },
 	{ "APT at runtime", test_apt_runtime },
@@ -896,6 +988,7 @@ static const struct test_case {
 	{ "APT during start-up, fail", test_apt_startup_fail },
 	{ "APT window", test_apt_window },
 	{ "independent entropy sources", test_independent },
+	{ "state reported to the ESDM", test_health_state },
 	{ "health tests disabled", test_disabled },
 };
 
