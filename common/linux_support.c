@@ -21,6 +21,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/capability.h>
 #include <poll.h>
 #include <pthread.h>
@@ -31,6 +32,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/shm.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -505,4 +508,201 @@ out_close:
 out:
 	memset_secure(buf, 0, sizeof(buf));
 	return ret;
+}
+
+/*
+ * Where the C library keeps named semaphores, sem_overview(7): sem.<name> with
+ * the GNU C library, <name> for one without the prefix.
+ */
+#define LINUX_SEM_DIR "/dev/shm"
+#define LINUX_SEM_PREFIX "sem."
+/* The mode the ESDM creates its semaphores with: nothing beyond is granted */
+#define LINUX_SEM_MODE (S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
+/* Rounds of create, check and replace before giving up */
+#define LINUX_SEM_ATTEMPTS 4
+
+/*
+ * The file of a named semaphore, without following a link. 0 if it is one to
+ * trust, -EPERM if not, -ENOENT without one.
+ */
+static int linux_sem_stat(int dirfd, const char *name, struct stat *sb)
+{
+	char file[NAME_MAX + 1];
+	int len;
+
+	/* As sem_open(3): leading slashes do not count, others are refused */
+	while (*name == '/')
+		name++;
+	if (!*name || strchr(name, '/'))
+		return -EINVAL;
+
+	len = snprintf(file, sizeof(file), LINUX_SEM_PREFIX "%s", name);
+	if (len < 0 || (size_t)len >= sizeof(file))
+		return -ENAMETOOLONG;
+
+	if (fstatat(dirfd, file, sb, AT_SYMLINK_NOFOLLOW) < 0) {
+		if (errno != ENOENT)
+			return -errno;
+		if (fstatat(dirfd, name, sb, AT_SYMLINK_NOFOLLOW) < 0)
+			return -errno;
+	}
+
+	if (!S_ISREG(sb->st_mode) ||
+	    (sb->st_uid != 0 && sb->st_uid != geteuid()) ||
+	    (sb->st_mode & (mode_t) ~(S_IFMT | LINUX_SEM_MODE)))
+		return -EPERM;
+
+	return 0;
+}
+
+/*
+ * A directory at the name of a semaphore, which sem_unlink(3) does not remove:
+ * removed if it is empty.
+ */
+static int linux_sem_rmdir(int dirfd, const char *name)
+{
+	char file[NAME_MAX + 1];
+	int len;
+
+	while (*name == '/')
+		name++;
+
+	len = snprintf(file, sizeof(file), LINUX_SEM_PREFIX "%s", name);
+	if (len < 0 || (size_t)len >= sizeof(file))
+		return -ENAMETOOLONG;
+
+	if (!unlinkat(dirfd, file, AT_REMOVEDIR))
+		return 0;
+	if (errno != ENOENT)
+		return -errno;
+
+	return unlinkat(dirfd, name, AT_REMOVEDIR) ? -errno : 0;
+}
+
+/*
+ * Open the semaphore that exists if it is one to trust. -EAGAIN: it went away
+ * or was replaced meanwhile, look again.
+ */
+static int linux_sem_open_checked(int dirfd, const char *name, sem_t **sem)
+{
+	struct stat before, after;
+	sem_t *tmp;
+	int ret;
+
+	ret = linux_sem_stat(dirfd, name, &before);
+	if (ret)
+		return ret == -ENOENT ? -EAGAIN : ret;
+
+	tmp = sem_open(name, 0);
+	if (tmp == SEM_FAILED)
+		return errno == ENOENT ? -EAGAIN : -errno;
+
+	/* A sem_t does not tell its file: is the one checked still there? */
+	ret = linux_sem_stat(dirfd, name, &after);
+	if (!ret &&
+	    (before.st_dev != after.st_dev || before.st_ino != after.st_ino))
+		ret = -EAGAIN;
+	if (ret) {
+		sem_close(tmp);
+		return ret == -ENOENT ? -EAGAIN : ret;
+	}
+
+	*sem = tmp;
+
+	return 0;
+}
+
+int linux_sem_create(const char *name, bool replace, sem_t **sem, bool *existed)
+{
+	unsigned int attempts;
+	int dirfd, ret = -EAGAIN;
+
+	*sem = SEM_FAILED;
+	if (existed)
+		*existed = false;
+
+	dirfd = open(LINUX_SEM_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (dirfd < 0)
+		return -errno;
+
+	for (attempts = 0; attempts < LINUX_SEM_ATTEMPTS; attempts++) {
+		/* One that this call creates is one of the caller */
+		*sem = sem_open(name, O_CREAT | O_EXCL, LINUX_SEM_MODE, 0);
+		if (*sem != SEM_FAILED) {
+			ret = 0;
+			break;
+		}
+		if (errno != EEXIST) {
+			ret = -errno;
+			break;
+		}
+
+		ret = linux_sem_open_checked(dirfd, name, sem);
+		if (!ret) {
+			if (existed)
+				*existed = true;
+			break;
+		}
+		if (ret == -EAGAIN)
+			continue;
+		if (ret != -EPERM)
+			break;
+
+		if (!replace) {
+			esdm_logger(
+				LOGGER_ERR, LOGGER_C_ANY,
+				"Semaphore %s has another owner than root and this process (UID %u), or a mode wider than 0644 - not used\n",
+				name, (unsigned int)geteuid());
+			break;
+		}
+
+		esdm_logger(
+			LOGGER_WARN, LOGGER_C_ANY,
+			"Semaphore %s has another owner than root and this process (UID %u), or a mode wider than 0644 - removing and recreating\n",
+			name, (unsigned int)geteuid());
+		if (sem_unlink(name) < 0 && errno != ENOENT) {
+			int err = errno;
+
+			if (err == EISDIR) {
+				err = -linux_sem_rmdir(dirfd, name);
+				if (!err)
+					continue;
+				esdm_logger(
+					LOGGER_ERR, LOGGER_C_ANY,
+					"Directory at the name of semaphore %s cannot be removed: %s\n",
+					name, strerror(err));
+				break;
+			}
+			esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
+				    "Semaphore %s cannot be removed: %s\n",
+				    name, strerror(err));
+			break;
+		}
+	}
+
+	close(dirfd);
+
+	if (ret == -EAGAIN) {
+		esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
+			    "Semaphore %s changes while it is opened\n", name);
+	}
+	if (ret)
+		*sem = SEM_FAILED;
+
+	return ret;
+}
+
+int linux_shm_check(int id, size_t size)
+{
+	struct shmid_ds buf;
+
+	/* A segment whose mode denies its status is none of the caller */
+	if (shmctl(id, IPC_STAT, &buf) < 0)
+		return errno == EACCES ? -EPERM : -errno;
+
+	/* The creator: it can hand the ownership to any user, root included */
+	if (buf.shm_perm.cuid != 0 && buf.shm_perm.cuid != geteuid())
+		return -EPERM;
+
+	return buf.shm_segsz < size ? -EINVAL : 0;
 }

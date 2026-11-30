@@ -244,6 +244,11 @@ updated together:
     of the write wakeup threshold, the semaphores stay binary, the version
     is published after the state; esdm-server ignores SIGUSR1 until its
     handler is installed
+  - fix: the server creates the segment exclusively and uses an existing one
+    only if root or its own user created it and it is large enough. One it
+    can neither use nor remove fails the start instead of being attached.
+    The CUSE daemons and libesdm_aux_client apply the same check and end or
+    return -EPERM. An empty directory at the name of a semaphore is removed
 
 * libesdm:
   - A process forked from one that runs the ESDM gets no output: every call

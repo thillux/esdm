@@ -24,10 +24,12 @@
 #include <string.h>
 #include <sys/shm.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "esdm_aux_client.h"
 #include "esdm_logger.h"
 #include "esdm_rpc_service.h"
+#include "linux_support.h"
 #include "ret_checkers.h"
 #include "visibility.h"
 
@@ -70,25 +72,14 @@ static int esdm_cuse_shm_status_create_shm(void)
 
 	key_t key = esdm_ftok(ESDM_SHM_NAME, ESDM_SHM_STATUS);
 
-	esdm_cuse_shmid = shmget(key, sizeof(struct esdm_shm_status),
-				 S_IRUSR | S_IRGRP | S_IROTH);
-	create_shm = (errno == ENOENT) ? 1 : 0;
+	/* Size and mode 0 find every segment of the key: the check decides */
+	esdm_cuse_shmid = shmget(key, 0, 0);
+	create_shm = (esdm_cuse_shmid < 0 && errno == ENOENT) ? 1 : 0;
 
 	/*
-	 * An existing segment is used as found, never removed: one without
-	 * attachment may be the one a starting server is about to attach. The
-	 * server takes over a stale segment of its own.
-	 *
-	 * Ownership is not enforced here: a client cannot know the server's
-	 * uid (it may run unprivileged), so rejecting on owner would break
-	 * legitimate cross-uid deployments and could strand a client whose
-	 * segment the server later re-creates. The primary defense against a
-	 * planted status segment is server-side: the server evicts any
-	 * foreign-owned segment when it (re)creates the segment. Note this only
-	 * covers segments planted before the server runs its create path; a
-	 * client that attaches while no server is running has no way to
-	 * authenticate the segment, so it relies on the version gate and the
-	 * server's eventual eviction.
+	 * An existing segment is never removed: one without attachment may be
+	 * the one a starting server is about to attach. The server takes over
+	 * a stale segment of its own.
 	 */
 
 	if (esdm_cuse_shmid < 0) {
@@ -106,6 +97,23 @@ static int esdm_cuse_shm_status_create_shm(void)
 				return -errsv;
 			}
 		}
+	}
+
+	/*
+	 * Any local user can create the segment before the server does, and
+	 * with it the need for entropy this client acts on. As the semaphore,
+	 * one of another creator than root and this process is not used; the
+	 * server removes it. The server creates its segment as root, before it
+	 * drops its privileges, or runs as the user of this process. The check
+	 * also covers a segment another user created since the lookup above.
+	 */
+	if (esdm_cuse_shmid >= 0 &&
+	    linux_shm_check(esdm_cuse_shmid, sizeof(struct esdm_shm_status))) {
+		esdm_logger(
+			LOGGER_ERR, LOGGER_C_ANY,
+			"ESDM shared memory segment has another creator than root and this process (UID %u), or is too small - not used\n",
+			(unsigned int)geteuid());
+		return -EPERM;
 	}
 
 	/* Read-only: this side only reads the status */
@@ -214,32 +222,25 @@ static void esdm_cuse_shm_status_close_sem(void)
 
 static int esdm_cuse_shm_status_create_sem(void)
 {
-	int errsv;
+	int ret;
 
-	esdm_semid_need_entropy_level = sem_open(ESDM_SEM_NEED_ENTROPY_LEVEL,
-						 O_CREAT | O_EXCL, 0644, 0);
-	if (esdm_semid_need_entropy_level == SEM_FAILED) {
-		if (errno == EEXIST) {
-			esdm_semid_need_entropy_level = sem_open(
-				ESDM_SEM_NEED_ENTROPY_LEVEL, O_CREAT, 0644, 0);
-			if (esdm_semid_need_entropy_level == SEM_FAILED)
-				goto err;
-		} else {
-			goto err;
-		}
+	/*
+	 * Not used if untrusted, see linux_sem_create(): the server removes it
+	 */
+	ret = linux_sem_create(ESDM_SEM_NEED_ENTROPY_LEVEL, false,
+			       &esdm_semid_need_entropy_level, NULL);
+	if (ret) {
+		esdm_logger(
+			LOGGER_ERR, LOGGER_C_ANY,
+			"ESDM change indicator semaphore creation failed: %s\n",
+			strerror(-ret));
+		return ret;
 	}
 
 	esdm_logger(LOGGER_DEBUG, LOGGER_C_ANY,
 		    "ESDM change indicator semaphore initialized\n");
 
 	return 0;
-
-err:
-	errsv = errno;
-	esdm_logger(LOGGER_ERR, LOGGER_C_ANY,
-		    "ESDM change indicator semaphore creation failed: %s\n",
-		    strerror(errsv));
-	return -errsv;
 }
 
 DSO_PUBLIC
