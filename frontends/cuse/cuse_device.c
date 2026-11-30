@@ -686,6 +686,27 @@ out:
 		fuse_reply_write(req, written);
 }
 
+/*
+ * Did a request that credits entropy possibly reach the ESDM? The RPC client
+ * does not send such a request twice and reports these errors when it was
+ * written and no usable answer came. The ESDM may have credited the entropy
+ * then, and the kernel must not credit it a second time. Every other error is
+ * of a request that was not sent or that the ESDM refused.
+ */
+static bool esdm_cuse_rpc_outcome_unknown(int ret)
+{
+	switch (ret) {
+	case -ETIMEDOUT:
+	case -ECONNRESET:
+	case -EPROTO:
+	case -EOVERFLOW:
+	case -EFAULT:
+		return true;
+	default:
+		return false;
+	}
+}
+
 void esdm_cuse_ioctl(int backend_fd, fuse_req_t req, unsigned long cmd,
 		     void *arg, struct fuse_file_info *fi, unsigned flags,
 		     const void *in_buf, size_t in_bufsz, size_t out_bufsz)
@@ -746,11 +767,11 @@ void esdm_cuse_ioctl(int backend_fd, fuse_req_t req, unsigned long cmd,
 			esdm_invoke(esdm_rpcc_rnd_add_to_ent_cnt_int(
 				ent_count_bits, req));
 			/*
-			 * In case of an error, update the kernel - not after
-			 * -ETIMEDOUT: the request reached the ESDM, which may
-			 * have credited it, and must not count twice.
+			 * In case of an error, update the kernel - unless the
+			 * ESDM may have credited the request already.
 			 */
-			if (ret && ret != -ETIMEDOUT && backend_fd >= 0) {
+			if (ret && !esdm_cuse_rpc_outcome_unknown(ret) &&
+			    backend_fd >= 0) {
 				if (ioctl(backend_fd, RNDADDTOENTCNT,
 					  &ent_count_bits) == -1)
 					ret = -errno;
@@ -781,13 +802,21 @@ void esdm_cuse_ioctl(int backend_fd, fuse_req_t req, unsigned long cmd,
 						     (size_t)rpi->buf_size };
 
 			fuse_reply_ioctl_retry(req, &iov, 1, NULL, 0);
-		} else if (rpi->entropy_count < 0 ||
-			   (uint64_t)rpi->entropy_count >
-				   (uint64_t)rpi->buf_size * 8) {
+		} else if (rpi->entropy_count < 0) {
+			fuse_reply_err(req, EINVAL);
+		} else if (!rpi->buf_size) {
 			/*
-			 * Reject a negative entropy_count (which would otherwise
-			 * become a huge value once cast to uint32_t) and any
-			 * claim of more entropy bits than the supplied buffer
+			 * No data is no error, as for the kernel. Nothing is
+			 * credited, where the kernel credits the count.
+			 */
+			if (!esdm_cuse_client_privileged(req))
+				fuse_reply_err(req, EPERM);
+			else
+				fuse_reply_ioctl(req, 0, NULL, 0);
+		} else if ((uint64_t)rpi->entropy_count >
+			   (uint64_t)rpi->buf_size * 8) {
+			/*
+			 * A claim of more entropy bits than the supplied buffer
 			 * can hold - stricter than the kernel, which takes it.
 			 */
 			fuse_reply_err(req, EINVAL);
@@ -808,7 +837,8 @@ void esdm_cuse_ioctl(int backend_fd, fuse_req_t req, unsigned long cmd,
 				(uint32_t)rpi->entropy_count, req));
 
 			/* In case of an error, update the kernel, as above */
-			if (ret && ret != -ETIMEDOUT && backend_fd >= 0) {
+			if (ret && !esdm_cuse_rpc_outcome_unknown(ret) &&
+			    backend_fd >= 0) {
 				if (ioctl(backend_fd, RNDADDENTROPY, rpi) == -1)
 					ret = -errno;
 				else

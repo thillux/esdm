@@ -301,6 +301,8 @@ updated together:
   - fix: RNDADDTOENTCNT refuses a negative count with EINVAL; it and
     RNDADDENTROPY do not credit the kernel after a request whose outcome in
     the ESDM is unknown
+  - fix: RNDADDENTROPY without data succeeds as with the kernel instead of
+    failing with EFAULT; it credits nothing
   - fix: the content of /proc is generated per open
 
 * getrandom library: GRND_NONBLOCK returns EAGAIN before the full seeding,
