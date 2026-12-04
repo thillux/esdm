@@ -56,6 +56,10 @@ int esdm_reinit(void);
  * Yet, it is also permissible to call it in the current thread if one
  * wants to synchronously wait until all DRNGs are initialized.
  *
+ * The monitor also publishes the need for entropy of the auxiliary pool in
+ * every round: writers thus learn of entropy that reached its maximum age.
+ * Without the monitor, the next operation on the pool publishes it.
+ *
  * @param [in] priv_init_completion Optional function pointer that is called
  *				    when privileged initialization is complete
  *
@@ -331,15 +335,18 @@ uint32_t esdm_avail_poolsize_aux(void);
 uint32_t esdm_get_aux_ent(void);
 
 /**
- * @brief Obtain the size of the state of the XDRBG-256 operating an auxiliary
- *	  pool, which is the most entropy a pool holds
+ * @brief Obtain the size of a block of the auxiliary pool, which is the size
+ *	  of the state of its XDRBG-256 as well
  *
- * @return state size in bits
+ * @return block size in bits
  */
 uint32_t esdm_get_digestsize(void);
 
 /**
  * @brief Set the entropy level of the auxiliary pool
+ *
+ * All credit is withdrawn. A level other than zero is then credited as
+ * esdm_pool_add_entropy() does, to the data the input hash of the pool holds.
  *
  * @param [in] entropy_bits Entropy rate in bits
  */
@@ -348,11 +355,14 @@ void esdm_pool_set_entropy(uint32_t entropy_bits);
 /**
  * @brief Credit entropy to the data in the auxiliary pool
  *
- * Adds the entropy to that of the first auxiliary pool, the one
- * esdm_pool_set_entropy() sets, up to the most a pool holds,
- * esdm_get_digestsize() - what RNDADDTOENTCNT of the kernel's random devices
- * does. The bits are added as given: where esdm_get_aux_ent() discounts the
- * oversampling of the pool, it does so for these as well.
+ * Credits data inserted without entropy before, as RNDADDTOENTCNT of the
+ * kernel's random devices does. With the SP800-90C oversampling in effect,
+ * esdm_get_aux_ent() reports 64 bits less. All credits given since the last
+ * insert of data without entropy add up to esdm_get_digestsize() bits at most;
+ * beyond that, and without such data, no entropy is credited.
+ *
+ * Preferred is esdm_pool_insert_aux(), which states the entropy for the data it
+ * belongs to.
  *
  * @param [in] entropy_bits Entropy in bits to add
  */

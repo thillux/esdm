@@ -234,24 +234,9 @@ static void *esdm_es_get_ent_thread(void *data)
 /* ES monitor worker loop */
 int esdm_es_mgr_monitor_initialize(void (*priv_init_completion)(void))
 {
-	unsigned int i, avail = 0;
 	bool priv_init_completed = false;
 
-	for_each_esdm_es (i) {
-		if (esdm_es[i]->active())
-			avail += !!esdm_es[i]->monitor_es;
-	}
-
-	if (!avail) {
-		esdm_logger(
-			LOGGER_DEBUG, LOGGER_C_ES,
-			"Full entropy monitor not started as no slow entropy sources present\n");
-		if (priv_init_completion)
-			priv_init_completion();
-
-		return 0;
-	}
-
+	/* Always runs: the auxiliary pool needs it, see esdm_aux_monitor() */
 	esdm_logger(LOGGER_DEBUG, LOGGER_C_ES,
 		    "Full entropy monitor started\n");
 
@@ -781,13 +766,11 @@ void esdm_set_write_wakeup_bits(uint32_t val)
 		return;
 
 	/*
-	 * Cap at what the auxiliary pool can actually hold - all
-	 * ESDM_NUM_AUX_POOLS of them, which is what esdm_set_wakeup_bits()
-	 * initializes this variable to. Capping at one digest, the ceiling of a
-	 * single pool, clamped every caller to 1/ESDM_NUM_AUX_POOLS of what it
-	 * asked for: the default read back from esdm_get_write_wakeup_bits()
-	 * could not be restored, and esdm_need_entropy() - hence the
-	 * /dev/random write poll - reported satisfied far too early.
+	 * Cap at what the auxiliary pool can hold - all ESDM_NUM_AUX_BLOCKS
+	 * blocks, which is what esdm_set_wakeup_bits() initializes this
+	 * variable to. A cap at one block would not let the default be
+	 * restored, and esdm_need_entropy() - hence the /dev/random write
+	 * poll - would report satisfied far too early.
 	 */
 	esdm_write_wakeup_bits = min_uint32(val, esdm_avail_poolsize_aux());
 
@@ -925,11 +908,11 @@ int esdm_es_mgr_initialize(void)
 	if (linux_personalization_string(&pers_string, &pers_length)) {
 		esdm_logger(
 			LOGGER_WARN, LOGGER_C_SERVER,
-			"Unable to fetch personalization string for insertion into all aux pools\n");
+			"Unable to fetch personalization string for insertion into the aux pool\n");
 	} else {
 		esdm_logger(
 			LOGGER_DEBUG, LOGGER_C_SERVER,
-			"Insert personalization string \"%s\" into all aux pools\n",
+			"Insert personalization string \"%s\" into the aux pool\n",
 			pers_string);
 		CKINT(esdm_pool_insert_aux((uint8_t *)pers_string, pers_length,
 					   0));

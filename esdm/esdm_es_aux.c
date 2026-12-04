@@ -25,6 +25,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <time.h>
 
 #include "config.h"
 #include "build_bug_on.h"
@@ -32,6 +34,7 @@
 #include "esdm_crypto.h"
 #include "esdm_definitions.h"
 #include "esdm_es_aux.h"
+#include "esdm_drng_mgr.h"
 #include "esdm_es_mgr.h"
 #include "esdm_shm_status.h"
 #include "esdm_xdrbg.h"
@@ -41,85 +44,465 @@
 #include "ret_checkers.h"
 #include "selftest_kat.h"
 #include "visibility.h"
+#include "xoshiro_prng.h"
 
 /*
  * This is the auxiliary pool
  *
- * Each pool is an XDRBG-256, see esdm_xdrbg.h. The pools are told apart by
- * the additional input alpha of their XDRBG, which carries the index of the
- * pool: the data inserted into several pools never yields identical states.
+ * Data flow:
  *
- * The pool aligned to 8 bytes comforts any used cipher implementation of the
- * XOF: for some accelerated implementations, we need an alignment to avoid a
- * realignment which involves memcpy(). The alignment to 8 bytes should satisfy
- * all crypto implementations.
+ *   data with     data without entropy
+ *   entropy       (no credit) |    |
+ *      |      +---------------+    +----------------------+
+ *      v      v                                           v
+ *   +------------+  digest  +--------------+  seed bits  +-----------+
+ *   | input hash | -------> | blocks, FIFO | ----------> | XDRBG-256 | -> out
+ *   +------------+          +--------------+             +-----------+
+ *
+ * 1. Input hash. One running hash (esdm_default_hash_cb, digest of at least
+ *    64 bytes) absorbs the data inserted with entropy and counts its credit.
+ *
+ * 2. Blocks. Once the input hash holds 512 bits of entropy plus the
+ *    oversampling, its digest becomes a block of 512 bits with full entropy:
+ *    a vetted conditioning function given 64 bits of entropy more than its
+ *    output is long delivers full entropy (SP800-90C section 3.2.2.2, FIPS
+ *    140-3 IG D.K resolution 19). The oversampling is 64 bits in SP800-90C
+ *    or FIPS mode (esdm_compress_osr()) and 0 bits otherwise or with the
+ *    build option aux-has-full-entropy. The pool keeps up to ESDM_AUX_BLOCKS
+ *    blocks (build option num-aux-blocks) and uses the oldest first; with
+ *    all in use, a new block replaces the oldest one. An extraction that
+ *    finds no block closes the input hash early: the block is then only as
+ *    long as the entropy the input hash holds, less the oversampling.
+ *
+ * 3. XDRBG-256 (esdm_xdrbg.h). For every chunk of output of at most 256 bits
+ *    it is reseeded with as many bits from the blocks and generates the
+ *    chunk, which is credited with the entropy of these bits. The
+ *    oversampling is applied once, at the input hash, and not again here.
+ *
+ * Data without credit - inserted without entropy, or with entropy the input
+ * hash did not absorb - go into the XDRBG, so the pool always delivers
+ * output, credited with 0 bits when it is depleted. Led by a different
+ * string they also go into the input hash, where a later credit
+ * (esdm_pool_add_entropy(), for RNDADDTOENTCNT of the kernel's random
+ * devices) makes them credited data. No data flow back from the XDRBG.
+ *
+ * Retirement. A block is wiped when it is older than the maximum age (build
+ * option aux-block-max-age, in seconds), counted from the first data that
+ * went into it: this bounds the time a local process has to read waiting
+ * entropy out of the memory of the ESDM through a microarchitectural attack.
+ * So that blocks filled by one burst are not all retired at once, each is
+ * retired earlier by a random time of at most one eighth of the maximum age.
+ * The input hash is emptied at the maximum age. Times are full seconds of a
+ * clock that also counts while the system is suspended.
+ *
+ * Entropy is counted in bits, data in bytes: a block that was closed early
+ * may be up to seven bits longer than the entropy it is credited with.
  */
 
-/* The additional input alpha: the name of the pool, see esdm_aux_alpha() */
+/* The additional input alpha: the name of the pool */
 #define ESDM_AUX_XDRBG_ALPHA "ESDM aux pool"
-#define ESDM_AUX_XDRBG_ALPHA_LEN (sizeof(ESDM_AUX_XDRBG_ALPHA) - 1 + 2)
 
-struct esdm_pool {
-	/* XDRBG-256 of the pool, initialized for the seed by the first insert */
+/* Lead data without credit: the XDRBG and the input hash differ in input */
+#define ESDM_AUX_DOMAIN_XDRBG "ESDM aux drbg"
+#define ESDM_AUX_DOMAIN_HASH "ESDM aux hash"
+
+/* A block: the first 64 bytes of a digest of the input hash */
+#define ESDM_AUX_BLOCK_SIZE 64
+#define ESDM_AUX_BLOCK_BITS (ESDM_AUX_BLOCK_SIZE << 3)
+
+#define ESDM_AUX_BLOCKS ESDM_NUM_AUX_BLOCKS
+
+/* The fuzz offset of a block is at most this share of the maximum age */
+#define ESDM_AUX_FUZZ_DIVISOR 8
+
+struct esdm_aux_block {
+	/* The digest of the input hash, or its first len bytes */
+	uint8_t data[ESDM_AUX_BLOCK_SIZE];
+	uint16_t len;
+
+	/* data[0] ... data[off - 1] were handed out already and are wiped */
+	uint16_t off;
+
+	/* Entropy of the remaining bytes data[off] ... data[len - 1] in bits */
+	uint16_t ent_bits;
+
+	/* Time in seconds at which the block is retired */
+	uint64_t retire_s;
+};
+
+struct esdm_aux_pool {
+	/* The output function, which also absorbs data without entropy */
 	struct esdm_xdrbg xdrbg;
 
-	/* Serialize read of entropy pool and update of aux pool */
+	/* The input hash, initialized whenever it exists, and its entropy */
+	const struct esdm_hash_cb *hash_cb;
+	void *hash;
+	uint32_t hash_ent_bits;
+
+	/* Time in seconds of the first data in the input hash */
+	uint64_t hash_time_s;
+
+	/* The blocks in use: blocks[0] is the oldest */
+	struct esdm_aux_block blocks[ESDM_AUX_BLOCKS];
+	uint32_t blocks_used;
+
+	/* Entropy of all blocks in bits */
+	uint32_t blocks_ent_bits;
+
+	/* Fuzz PRNG, seeded from the OS RNG - unseeded, blocks get no fuzz */
+	struct xoshiro_state fuzz_prng;
+	bool fuzz_seeded;
+
+	/* Did the input hash absorb any data since it was emptied? */
+	bool hash_has_data;
+
+	/*
+	 * Entropy esdm_pool_add_entropy() may still credit to data absorbed
+	 * without credit: at most one block per insert of such data
+	 */
+	uint32_t creditable_bits;
+
+	/* Serialize all operations on the pool */
 	mutex_w_t lock;
 
-	/* tracks entropy estimate in this pool */
-	atomic_int aux_entropy_bits;
-
-	/* used for domain separation of inputs inserted into multiple pools */
-	uint16_t idx;
+	/* Entropy the pool delivers, published for esdm_aux_avail_entropy() */
+	atomic_int avail_bits;
 
 	/* Was lock above initialized? Never reset - the lock is not destroyed */
 	bool lock_initialized;
-} __aligned(ESDM_KCAPI_ALIGN);
+};
 
-/*
- * Global array of pools, use constant number of members
- * such that compiler optimizations can take place
- * e.g. eliminate loops, when only one pool is used.
- */
-static struct esdm_pool esdm_pools[ESDM_NUM_AUX_POOLS] = { 0 };
+static struct esdm_aux_pool esdm_aux_pool = { 0 };
+
+/* Maximum age of a block in seconds */
+static _Atomic uint32_t esdm_aux_block_max_age = ESDM_AUX_BLOCK_MAX_AGE;
 
 /********************************** Helper ***********************************/
 
-/*
- * Entropy in bits a pool delivers for the @count_bits bits it is credited
- * with: its output is generated in blocks of at most the security strength of
- * the XDRBG (esdm_aux_get_pool()), each of them credited with what the pool
- * holds for it less the oversampling due to the aux pool conditioning.
- */
-static uint32_t esdm_aux_extractable(uint32_t count_bits)
+/* Oversampling of the input hash in bits, on top of the credit of a block */
+static uint32_t esdm_aux_osr(void)
 {
 #ifdef ESDM_AUX_INPUT_HAS_FULL_ENTROPY
-	return count_bits;
+	return 0;
 #else
-	return esdm_xdrbg_extractable_bits(count_bits, esdm_compress_osr());
+	return esdm_compress_osr();
 #endif
 }
 
-/* Entropy in bits present in aux pool */
-static uint32_t esdm_aux_avail_entropy_pool(struct esdm_pool *pool)
+/* Internal, for the tests, which cannot wait for the default maximum age */
+void esdm_aux_block_max_age_set(uint32_t seconds)
 {
-	/* Cap available entropy with max entropy */
-	uint32_t avail_bits =
-		min_uint32(esdm_get_digestsize(),
-			   atomic_read_u32(&pool->aux_entropy_bits));
-
-	return esdm_aux_extractable(avail_bits);
+	atomic_store(&esdm_aux_block_max_age, seconds ? seconds : 1);
 }
 
+/* Time in full seconds, counting a suspended system - false without a clock */
+static bool esdm_aux_now(uint64_t *now_s)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_BOOTTIME, &ts))
+		return false;
+
+	*now_s = (uint64_t)ts.tv_sec;
+	return true;
+}
+
+/* Entropy in bits the input hash can still be credited with, 0 without it */
+static uint32_t esdm_aux_hash_room(const struct esdm_aux_pool *pool)
+{
+	uint32_t capacity = ESDM_AUX_BLOCK_BITS + esdm_aux_osr();
+
+	if (!pool->hash)
+		return 0;
+	return capacity - min_uint32(pool->hash_ent_bits, capacity);
+}
+
+/* Entropy in bits of the block the input hash would be closed into now */
+static uint32_t esdm_aux_hash_yield(const struct esdm_aux_pool *pool)
+{
+	uint32_t bits = pool->hash_ent_bits, osr_bits = esdm_aux_osr();
+
+	bits = (bits > osr_bits) ? bits - osr_bits : 0;
+	return min_uint32(bits, ESDM_AUX_BLOCK_BITS);
+}
+
+/* Publish the entropy the pool delivers. The caller holds the lock. */
+static void esdm_aux_update_avail(struct esdm_aux_pool *pool)
+{
+	uint32_t bits = pool->blocks_ent_bits + esdm_aux_hash_yield(pool);
+
+	atomic_store(&pool->avail_bits,
+		     (int)min_uint32(bits,
+				     ESDM_AUX_BLOCKS * ESDM_AUX_BLOCK_BITS));
+}
+
+static void esdm_aux_hash_free(struct esdm_aux_pool *pool)
+{
+	if (pool->hash) {
+		pool->hash_cb->hash_desc_zero(pool->hash);
+		pool->hash_cb->hash_dealloc(pool->hash);
+		pool->hash = NULL;
+	}
+}
+
+/*
+ * Empty the input hash and initialize it for a new message. If that fails,
+ * it is released: the pool then credits no data and fails its self test.
+ */
+static void esdm_aux_hash_reset(struct esdm_aux_pool *pool)
+{
+	pool->hash_ent_bits = 0;
+	pool->hash_time_s = 0;
+	pool->hash_has_data = false;
+	pool->creditable_bits = 0;
+
+	if (!pool->hash)
+		return;
+
+	pool->hash_cb->hash_desc_zero(pool->hash);
+	if (pool->hash_cb->hash_init(pool->hash)) {
+		esdm_logger(LOGGER_ERR, LOGGER_C_ES,
+			    "Aux pool: the input hash cannot be initialized\n");
+		esdm_aux_hash_free(pool);
+	}
+}
+
+/* Absorb data into the input hash, which is emptied if the hash fails */
+static int esdm_aux_hash_update(struct esdm_aux_pool *pool, const uint8_t *in,
+				size_t inlen)
+{
+	int ret = pool->hash_cb->hash_update(pool->hash, in, inlen);
+
+	if (ret)
+		esdm_aux_hash_reset(pool);
+	else
+		pool->hash_has_data = true;
+	return ret;
+}
+
+/* Remove the block @idx, keeping the order of the others */
+static void esdm_aux_block_remove(struct esdm_aux_pool *pool, uint32_t idx)
+{
+	struct esdm_aux_block *block = &pool->blocks[idx];
+
+	pool->blocks_ent_bits -= block->ent_bits;
+	pool->blocks_used--;
+	if (idx < pool->blocks_used)
+		memmove(block, block + 1,
+			(pool->blocks_used - idx) * sizeof(*block));
+	memset_secure(&pool->blocks[pool->blocks_used], 0, sizeof(*block));
+}
+
+static void esdm_aux_blocks_wipe(struct esdm_aux_pool *pool)
+{
+	memset_secure(pool->blocks, 0, sizeof(pool->blocks));
+	pool->blocks_used = 0;
+	pool->blocks_ent_bits = 0;
+}
+
+/* Withdraw all credit: wipe the blocks and empty the input hash */
+static void esdm_aux_drop_credit(struct esdm_aux_pool *pool)
+{
+	esdm_aux_blocks_wipe(pool);
+	esdm_aux_hash_reset(pool);
+}
+
+/*
+ * Insert data without credit, led by a string per target: into the XDRBG,
+ * where they stir every later output, and into the input hash, where
+ * esdm_pool_add_entropy() may credit them with one block per insert at most.
+ */
+static int esdm_aux_stir(struct esdm_aux_pool *pool, const uint8_t *in,
+			 size_t inlen)
+{
+	static const uint8_t domain_xdrbg[] = ESDM_AUX_DOMAIN_XDRBG;
+	static const uint8_t domain_hash[] = ESDM_AUX_DOMAIN_HASH;
+	int ret;
+
+	/* Without data: only makes sure that the XDRBG has a state */
+	if (!inlen)
+		return esdm_xdrbg_insert(&pool->xdrbg, in, 0);
+
+	ret = esdm_xdrbg_insert(&pool->xdrbg, domain_xdrbg,
+				sizeof(domain_xdrbg) - 1);
+	if (!ret)
+		ret = esdm_xdrbg_insert(&pool->xdrbg, in, inlen);
+	if (ret || !pool->hash)
+		return ret;
+
+	ret = esdm_aux_hash_update(pool, domain_hash, sizeof(domain_hash) - 1);
+	if (!ret)
+		ret = esdm_aux_hash_update(pool, in, inlen);
+	if (!ret)
+		pool->creditable_bits = ESDM_AUX_BLOCK_BITS;
+	return ret;
+}
+
+/* Remove every block whose retirement time has come */
+static void esdm_aux_drop_old_blocks(struct esdm_aux_pool *pool,
+				     uint64_t now_s)
+{
+	uint32_t i = 0;
+
+	while (i < pool->blocks_used) {
+		if (pool->blocks[i].retire_s > now_s) {
+			i++;
+			continue;
+		}
+
+		esdm_logger(LOGGER_DEBUG, LOGGER_C_ES,
+			    "Aux pool: block retired by its age\n");
+		/* The next block moves to index i */
+		esdm_aux_block_remove(pool, i);
+	}
+}
+
+/* Empty the input hash if its first data is older than the maximum age */
+static void esdm_aux_drop_old_input_hash(struct esdm_aux_pool *pool,
+					 uint64_t now_s)
+{
+	uint64_t max_age_s = atomic_load(&esdm_aux_block_max_age);
+
+	if (pool->hash_ent_bits && pool->hash_time_s + max_age_s <= now_s)
+		esdm_aux_hash_reset(pool);
+}
+
+/*
+ * Drop outdated entropy. Every operation on the pool calls this first, with
+ * the lock held. @now_s is set to the current time in seconds.
+ */
+static void esdm_aux_drop_outdated_entropy(struct esdm_aux_pool *pool,
+					   uint64_t *now_s)
+{
+	/* Without a clock no age is known: treat everything as too old */
+	if (!esdm_aux_now(now_s)) {
+		*now_s = 0;
+		esdm_aux_drop_credit(pool);
+		return;
+	}
+
+	esdm_aux_drop_old_blocks(pool, *now_s);
+	esdm_aux_drop_old_input_hash(pool, *now_s);
+}
+
+/*
+ * Time at which a block closed now is retired: the maximum age after the
+ * first data of the input hash, less the fuzz, which thus only shortens the
+ * life of a block. The fuzz is no secret: no cryptographic PRNG is needed.
+ */
+static uint64_t esdm_aux_block_retire_time(struct esdm_aux_pool *pool)
+{
+	uint64_t max_age_s = atomic_load(&esdm_aux_block_max_age);
+	uint64_t fuzz_s = 0;
+
+	if (pool->fuzz_seeded)
+		fuzz_s = xoshiro_generate_interval(
+			&pool->fuzz_prng, 0,
+			max_age_s / ESDM_AUX_FUZZ_DIVISOR + 1);
+
+	return pool->hash_time_s + max_age_s - fuzz_s;
+}
+
+/*
+ * Close the input hash: its digest becomes the newest block, as long as the
+ * entropy it is credited with, replacing the oldest one if all are in use.
+ *
+ * @return false if there is nothing to close or if the hash failed, which
+ * empties the input hash.
+ */
+static bool esdm_aux_hash_close(struct esdm_aux_pool *pool)
+{
+	uint8_t digest[ESDM_MAX_DIGESTSIZE];
+	uint32_t ent_bits = esdm_aux_hash_yield(pool);
+	struct esdm_aux_block *block;
+
+	if (!pool->hash || !ent_bits)
+		return false;
+
+	if (pool->hash_cb->hash_final(pool->hash, digest)) {
+		/* The data of the input hash are lost, their credit as well */
+		memset_secure(digest, 0, sizeof(digest));
+		esdm_aux_hash_reset(pool);
+		return false;
+	}
+
+	if (pool->blocks_used >= ESDM_AUX_BLOCKS)
+		esdm_aux_block_remove(pool, 0);
+
+	block = &pool->blocks[pool->blocks_used];
+	block->len = (uint16_t)((ent_bits + 7) >> 3);
+	block->off = 0;
+	block->ent_bits = (uint16_t)ent_bits;
+	block->retire_s = esdm_aux_block_retire_time(pool);
+	memcpy(block->data, digest, block->len);
+	memset_secure(digest, 0, sizeof(digest));
+
+	pool->blocks_used++;
+	pool->blocks_ent_bits += ent_bits;
+
+	esdm_aux_hash_reset(pool);
+	return true;
+}
+
+/*
+ * Take up to @len bytes from the blocks, oldest first, and wipe them there.
+ * When the blocks are empty, the input hash is closed early to get one more.
+ *
+ * @return the bytes written to @out; @ent_bits is set to their entropy.
+ */
+static uint32_t esdm_aux_blocks_take(struct esdm_aux_pool *pool, uint8_t *out,
+				     uint32_t len, uint32_t *ent_bits)
+{
+	struct esdm_aux_block *oldest = &pool->blocks[0];
+	uint32_t taken = 0;
+
+	*ent_bits = 0;
+
+	while (taken < len) {
+		uint32_t bytes, bits;
+
+		if (!pool->blocks_used && !esdm_aux_hash_close(pool))
+			break;
+
+		bytes = min_uint32(len - taken,
+				   (uint32_t)(oldest->len - oldest->off));
+		bits = min_uint32(oldest->ent_bits, bytes << 3);
+
+		memcpy(out + taken, oldest->data + oldest->off, bytes);
+		memset_secure(oldest->data + oldest->off, 0, bytes);
+		taken += bytes;
+		*ent_bits += bits;
+
+		oldest->off = (uint16_t)(oldest->off + bytes);
+		oldest->ent_bits = (uint16_t)(oldest->ent_bits - bits);
+		pool->blocks_ent_bits -= bits;
+
+		/* Used up: the next block becomes the oldest */
+		if (oldest->off >= oldest->len)
+			esdm_aux_block_remove(pool, 0);
+	}
+
+	return taken;
+}
+
+/*
+ * Entropy in bits the auxiliary pool delivers, as published by the last
+ * operation on the pool. Blocks may have grown too old since, so the reader
+ * retires them itself - with a trylock only: callers may hold locks of
+ * their own. If it fails, the running operation publishes a current value.
+ */
 static uint32_t esdm_aux_avail_entropy(uint32_t __unused u)
 {
-	size_t i;
-	uint32_t avail_bits = 0;
+	struct esdm_aux_pool *pool = &esdm_aux_pool;
+	uint64_t now_s;
 
-	for (i = 0; i < ESDM_NUM_AUX_POOLS; ++i)
-		avail_bits += esdm_aux_avail_entropy_pool(&esdm_pools[i]);
+	if (pool->lock_initialized && !mutex_w_trylock(&pool->lock)) {
+		esdm_aux_drop_outdated_entropy(pool, &now_s);
+		esdm_aux_update_avail(pool);
+		mutex_w_unlock(&pool->lock);
+	}
 
-	return avail_bits;
+	return atomic_read_u32(&pool->avail_bits);
 }
 
 DSO_PUBLIC
@@ -128,62 +511,103 @@ uint32_t esdm_get_aux_ent(void)
 	return esdm_aux_avail_entropy(0);
 }
 
+static uint32_t esdm_aux_max_entropy(void)
+{
+	return ESDM_AUX_BLOCKS * ESDM_AUX_BLOCK_BITS;
+}
+
 static void esdm_set_wakeup_bits(void)
 {
-	uint32_t digestsize = esdm_aux_extractable(esdm_get_digestsize());
+	esdm_write_wakeup_bits = esdm_aux_max_entropy();
+}
 
-	esdm_write_wakeup_bits = ESDM_NUM_AUX_POOLS * digestsize;
+/*
+ * Allocate the input hash: the hash of the ESDM. A block is the first 64
+ * bytes of its digest, which must be that long at least and fit the buffer
+ * it is finalized into.
+ */
+static int esdm_aux_hash_alloc(struct esdm_aux_pool *pool)
+{
+	const struct esdm_hash_cb *hash_cb = esdm_default_hash_cb;
+	uint32_t digestsize;
+	int ret;
+
+	if (pool->hash)
+		return 0;
+
+	if (!hash_cb->hash_alloc)
+		return -EOPNOTSUPP;
+	ret = hash_cb->hash_alloc(&pool->hash);
+	if (ret) {
+		pool->hash = NULL;
+		return ret;
+	}
+	pool->hash_cb = hash_cb;
+
+	digestsize = hash_cb->hash_digestsize(pool->hash);
+	if (digestsize < ESDM_AUX_BLOCK_SIZE ||
+	    digestsize > ESDM_MAX_DIGESTSIZE) {
+		esdm_logger(
+			LOGGER_ERR, LOGGER_C_ES,
+			"Aux pool: the hash %s has a digest of %u bytes, %u bytes are needed\n",
+			hash_cb->hash_name(), digestsize, ESDM_AUX_BLOCK_SIZE);
+		hash_cb->hash_dealloc(pool->hash);
+		pool->hash = NULL;
+		return -EOPNOTSUPP;
+	}
+
+	return 0;
 }
 
 static int esdm_aux_init(void)
 {
-	uint16_t i;
-	int ret = 0;
+	struct esdm_aux_pool *pool = &esdm_aux_pool;
+	int ret = 0, fuzz_ret = 0;
 
-	/* Sanity check for at least one pool */
-	BUILD_BUG_ON(ESDM_NUM_AUX_POOLS <= 0);
+	/* Sanity check for at least one block */
+	BUILD_BUG_ON(ESDM_AUX_BLOCKS <= 0);
 
-	/* Sanity check to not overflow the idx variable */
-	BUILD_BUG_ON(ESDM_NUM_AUX_POOLS >
-		     (1 << (sizeof(esdm_pools[0].idx) << 3)) - 1);
+	/* A digest of the input hash fits the buffer it is finalized into */
+	BUILD_BUG_ON(ESDM_AUX_BLOCK_SIZE > ESDM_MAX_DIGESTSIZE);
 
 	/*
-	 * Initialize the member variables of the pool as we cannot do that
-	 * during compile time.
+	 * Also the reinit callback (esdm_es_mgr_reinitialize()), where the
+	 * pool still carries its contexts and a live lock: the XOF context is
+	 * released below rather than leaked, and the lock is initialized only
+	 * once - mutex_w_init() on an initialized mutex is undefined. The lock
+	 * outlives esdm_aux_fini(), so an init after a fini takes the same
+	 * path with the contexts already NULL.
 	 */
-	for (i = 0; i < (uint16_t)ESDM_NUM_AUX_POOLS; ++i) {
-		struct esdm_pool *pool = &esdm_pools[i];
-
-		/*
-		 * Allow this to be called multiple times: it is also the reinit
-		 * callback (esdm_es_mgr_reinitialize()), where the pool still
-		 * carries the previous round's XOF context and a live lock.
-		 * Release the context rather than overwriting the pointer, which
-		 * leaks it on every esdm_reinit(), and touch the lock only once,
-		 * as re-running mutex_w_init() on an initialized mutex is
-		 * undefined. The lock outlives esdm_aux_fini(), so an init after
-		 * a fini takes the same path with the context already NULL.
-		 */
-		if (!pool->lock_initialized) {
-			CKINT(mutex_w_init(&pool->lock, 0, 0));
-			pool->lock_initialized = true;
-		}
-
-		/*
-		 * Replace the XOF context and reset the entropy count under the
-		 * pool lock as a whole: a concurrent esdm_pool_insert_aux()
-		 * must neither see the context released or not yet allocated
-		 * nor have the entropy it credits in between wiped out.
-		 */
-		mutex_w_lock(&pool->lock);
-		if (pool->xdrbg.xof)
-			esdm_xdrbg_zero_free(&pool->xdrbg);
-		atomic_store(&pool->aux_entropy_bits, 0);
-		pool->idx = i;
-		ret = esdm_xdrbg_alloc(&pool->xdrbg);
-		mutex_w_unlock(&pool->lock);
-		CKINT(ret);
+	if (!pool->lock_initialized) {
+		CKINT(mutex_w_init(&pool->lock, 0, 0));
+		pool->lock_initialized = true;
 	}
+
+	/*
+	 * Replace the contexts and reset the pool under its lock: a concurrent
+	 * esdm_pool_insert_aux() must not see a context released or not yet
+	 * allocated, nor lose the entropy it credits in between.
+	 */
+	mutex_w_lock(&pool->lock);
+	if (pool->xdrbg.xof)
+		esdm_xdrbg_zero_free(&pool->xdrbg);
+	ret = esdm_xdrbg_alloc(&pool->xdrbg);
+	if (!ret)
+		ret = esdm_aux_hash_alloc(pool);
+	esdm_aux_drop_credit(pool);
+	if (!pool->fuzz_seeded) {
+		fuzz_ret = xoshiro_init(&pool->fuzz_prng);
+		pool->fuzz_seeded = !fuzz_ret;
+	}
+	esdm_aux_update_avail(pool);
+	mutex_w_unlock(&pool->lock);
+	CKINT(ret);
+
+	if (fuzz_ret)
+		esdm_logger(
+			LOGGER_WARN, LOGGER_C_ES,
+			"no seed for the fuzz of the block retirement available (%d) - the blocks of the aux pool are retired at their maximum age\n",
+			fuzz_ret);
 
 	esdm_set_wakeup_bits();
 
@@ -193,7 +617,8 @@ static int esdm_aux_init(void)
 	 */
 	esdm_shm_status_set_need_entropy();
 
-	esdm_logger(LOGGER_VERBOSE, LOGGER_C_ANY, "Aux ES XDRBG allocated\n");
+	esdm_logger(LOGGER_VERBOSE, LOGGER_C_ANY,
+		    "Aux ES XDRBG and input hash allocated\n");
 
 out:
 	return ret;
@@ -201,85 +626,240 @@ out:
 
 static void esdm_aux_fini(void)
 {
-	size_t i;
+	struct esdm_aux_pool *pool = &esdm_aux_pool;
 
-	for (i = 0; i < ESDM_NUM_AUX_POOLS; ++i) {
-		struct esdm_pool *pool = &esdm_pools[i];
+	/* Release the contexts under the lock - see esdm_aux_init() */
+	if (pool->lock_initialized)
+		mutex_w_lock(&pool->lock);
+	esdm_xdrbg_zero_free(&pool->xdrbg);
+	esdm_aux_drop_credit(pool);
+	esdm_aux_hash_free(pool);
+	esdm_aux_update_avail(pool);
+	if (pool->lock_initialized)
+		mutex_w_unlock(&pool->lock);
 
-		/* Release the context under the lock - see esdm_aux_init() */
-		if (pool->lock_initialized)
-			mutex_w_lock(&pool->lock);
-		esdm_xdrbg_zero_free(&pool->xdrbg);
-		if (pool->lock_initialized)
-			mutex_w_unlock(&pool->lock);
-	}
-
-	esdm_logger(LOGGER_DEBUG, LOGGER_C_ANY, "Aux ES XDRBG deallocated\n");
+	esdm_logger(LOGGER_DEBUG, LOGGER_C_ANY,
+		    "Aux ES XDRBG and input hash deallocated\n");
 }
 
-/* Obtain the size of the state of the XDRBG of a pool in bits */
+/* Obtain the size of a block and of the state of the XDRBG in bits */
 DSO_PUBLIC
 uint32_t esdm_get_digestsize(void)
 {
+	BUILD_BUG_ON(ESDM_XDRBG_V_SIZE != ESDM_AUX_BLOCK_SIZE);
+
 	return ESDM_XDRBG_V_SIZE << 3;
 }
 
-static void esdm_pool_set_entropy_pool(struct esdm_pool *pool,
-				       uint32_t entropy_bits)
+/******************************** Insert data *********************************/
+
+/*
+ * Add data with @ent_bits bits of entropy to the input hash, and close it
+ * into a block if it is full then. The caller made sure there is room.
+ */
+static int esdm_aux_hash_add(struct esdm_aux_pool *pool, const uint8_t *in,
+			     size_t inlen, uint32_t ent_bits, uint64_t now_s)
 {
-	atomic_store(&pool->aux_entropy_bits, (int)entropy_bits);
+	int ret = esdm_aux_hash_update(pool, in, inlen);
+
+	if (ret)
+		return ret;
+
+	/* The age of the future block counts from its first data */
+	if (!pool->hash_ent_bits)
+		pool->hash_time_s = now_s;
+	pool->hash_ent_bits += min_uint32(ent_bits, esdm_aux_hash_room(pool));
+
+	if (!esdm_aux_hash_room(pool))
+		esdm_aux_hash_close(pool);
+	return 0;
 }
 
 /*
- * Add to the entropy content of @pool, capped at @cap bits - the size of the
- * state of its XDRBG, compliant to SP800-90B section 3.1.5.1 table 1. The
- * caller holds the pool lock.
+ * Insert data whose entropy is less than its length. Where the entropy sits
+ * is unknown, so the data goes into the input hash as a whole, credited with
+ * as much as the input hash has room for; the rest is not credited. The
+ * input hash is not closed early to make room: a block made on an insert is
+ * always a full one, so that the pool can fill up to its reported size.
+ *
+ * @absorbed: @inlen, or 0 without an input hash.
  */
-static void esdm_pool_add_entropy_pool(struct esdm_pool *pool,
-				       uint32_t entropy_bits, uint32_t cap)
+static int esdm_aux_insert_whole(struct esdm_aux_pool *pool, const uint8_t *in,
+				 size_t inlen, uint32_t ent_bits,
+				 uint64_t now_s, size_t *absorbed)
 {
-	uint32_t existing = atomic_read_u32(&pool->aux_entropy_bits);
+	int ret;
 
-	/* Guard against overflow in the addition */
-	if (entropy_bits > cap - min_uint32(existing, cap))
-		entropy_bits = cap;
+	*absorbed = 0;
+
+	if (!esdm_aux_hash_room(pool))
+		return 0;
+
+	ret = esdm_aux_hash_add(pool, in, inlen, ent_bits, now_s);
+	if (!ret)
+		*absorbed = inlen;
+	return ret;
+}
+
+/*
+ * Insert data with full entropy, 8 bits per byte. Every part of it has full
+ * entropy too, so it is split: the input hash takes the bytes it has room
+ * for, is closed into a block, and so on.
+ *
+ * @absorbed: bytes that went into the input hash - 0 without an input hash.
+ */
+static int esdm_aux_insert_full_entropy(struct esdm_aux_pool *pool,
+					const uint8_t *in, size_t inlen,
+					uint64_t now_s, size_t *absorbed)
+{
+	*absorbed = 0;
+
+	while (*absorbed < inlen) {
+		uint32_t room_bits;
+		size_t bytes;
+		int ret;
+
+		room_bits = esdm_aux_hash_room(pool);
+		if (!room_bits)
+			break;
+
+		bytes = min_size((room_bits + 7) >> 3, inlen - *absorbed);
+		ret = esdm_aux_hash_add(pool, in + *absorbed, bytes,
+					(uint32_t)(bytes << 3), now_s);
+		if (ret)
+			return ret;
+		*absorbed += bytes;
+	}
+
+	return 0;
+}
+
+DSO_PUBLIC
+int esdm_pool_insert_aux(const uint8_t *inbuf, size_t inbuflen,
+			 uint32_t entropy_bits)
+{
+	struct esdm_aux_pool *pool = &esdm_aux_pool;
+	uint64_t now_s;
+	size_t absorbed = 0;
+	bool full_entropy;
+	int ret = 0, hash_ret;
+
+	/*
+	 * There can never be more entropy than the size of the input buffer.
+	 * Guard against overflow for large inbuflen values.
+	 */
+	if (inbuflen <= (UINT32_MAX >> 3))
+		entropy_bits =
+			min_uint32(entropy_bits, (uint32_t)(inbuflen << 3));
+	full_entropy = entropy_bits && inbuflen <= (UINT32_MAX >> 3) &&
+		       entropy_bits == (uint32_t)(inbuflen << 3);
+
+	mutex_w_lock(&pool->lock);
+
+	/*
+	 * Shortcut: data without entropy stirs the XDRBG. Nobody is notified,
+	 * as the entropy level stays - unless the input hash fails and loses
+	 * its credit.
+	 */
+	if (!entropy_bits) {
+		ret = esdm_aux_stir(pool, inbuf, inbuflen);
+		if (ret)
+			esdm_aux_update_avail(pool);
+		mutex_w_unlock(&pool->lock);
+		if (ret)
+			esdm_shm_status_set_need_entropy();
+		return ret;
+	}
+
+	esdm_aux_drop_outdated_entropy(pool, &now_s);
+
+	if (full_entropy)
+		hash_ret = esdm_aux_insert_full_entropy(pool, inbuf, inbuflen,
+							now_s, &absorbed);
 	else
-		entropy_bits += existing;
-	esdm_pool_set_entropy_pool(pool, min_uint32(entropy_bits, cap));
+		hash_ret = esdm_aux_insert_whole(pool, inbuf, inbuflen,
+						 entropy_bits, now_s,
+						 &absorbed);
+
+	/* What the input hash did not absorb stirs the XDRBG, without credit */
+	if (absorbed < inbuflen)
+		ret = esdm_aux_stir(pool, inbuf + absorbed,
+				    inbuflen - absorbed);
+
+	/* A failed hash lost what the input hash held: report it */
+	if (!ret)
+		ret = hash_ret;
+
+	esdm_aux_update_avail(pool);
+	mutex_w_unlock(&pool->lock);
+
+	esdm_logger(
+		LOGGER_DEBUG, LOGGER_C_ES,
+		"Aux pool: %zu bytes of data with %u bits of entropy inserted, %zu bytes of them into the input hash\n",
+		inbuflen, entropy_bits, absorbed);
+
+	/*
+	 * As the DRNG is newly seeded, maybe the need entropy flag can be
+	 * unset?
+	 */
+	esdm_shm_status_set_need_entropy();
+
+	/* notify others about newly added entropy */
+	if (!ret)
+		esdm_es_add_entropy();
+
+	return ret;
+}
+
+/*
+ * Credit @entropy_bits bits of entropy to the data the input hash holds
+ * without credit, see esdm_aux_stir(). All credits since the last insert of
+ * such data add up to one block at most, and to no more than the input hash
+ * has room for.
+ *
+ * @return false if nothing can be credited. The caller holds the lock.
+ */
+static bool esdm_aux_credit(struct esdm_aux_pool *pool, uint32_t entropy_bits,
+			    uint64_t now_s)
+{
+	entropy_bits = min_uint32(entropy_bits, pool->creditable_bits);
+	entropy_bits = min_uint32(entropy_bits, esdm_aux_hash_room(pool));
+	if (!entropy_bits)
+		return false;
+
+	/* The age of the future block counts from its first credit */
+	if (!pool->hash_ent_bits)
+		pool->hash_time_s = now_s;
+	pool->hash_ent_bits += entropy_bits;
+	pool->creditable_bits -= entropy_bits;
+
+	if (!esdm_aux_hash_room(pool))
+		esdm_aux_hash_close(pool);
+	return true;
 }
 
 /* Set entropy content in user-space controllable aux pool */
 DSO_PUBLIC
 void esdm_pool_set_entropy(uint32_t entropy_bits)
 {
-	size_t i;
+	struct esdm_aux_pool *pool = &esdm_aux_pool;
+	uint64_t now_s;
 
 	/*
-	 * this interface can only influence the first pool
-	 * slot for security reasons, when entropy_bits > 0
-	 *
-	 * it can nevertheless reset all pools to zero
+	 * All credit is withdrawn: the blocks are wiped, and the input hash
+	 * keeps its data, which do no harm, as data without credit. A level
+	 * other than zero is credited to these data, if there are any.
 	 */
-	for (i = 0; i < ESDM_NUM_AUX_POOLS; i++) {
-		/*
-		 * Hold the pool lock so this absolute set stays consistent with
-		 * the lock-guarded read-modify-write sequences on aux_entropy_bits
-		 * in esdm_aux_pool_insert_locked() and esdm_aux_get_pool(); an
-		 * unlocked atomic_store() could otherwise clobber a concurrent
-		 * xchg/add and corrupt the entropy accounting.
-		 */
-		mutex_w_lock(&esdm_pools[i].lock);
-		/* No credit for a pool without a state, see below */
-		if (entropy_bits &&
-		    !esdm_xdrbg_seed_initialized(&esdm_pools[i].xdrbg))
-			esdm_pool_set_entropy_pool(&esdm_pools[i], 0);
-		else
-			esdm_pool_set_entropy_pool(&esdm_pools[i],
-						   entropy_bits);
-		mutex_w_unlock(&esdm_pools[i].lock);
-		if (entropy_bits != 0)
-			break;
-	}
+	mutex_w_lock(&pool->lock);
+	esdm_aux_drop_outdated_entropy(pool, &now_s);
+	esdm_aux_blocks_wipe(pool);
+	pool->hash_ent_bits = 0;
+	pool->hash_time_s = 0;
+	pool->creditable_bits = pool->hash_has_data ? ESDM_AUX_BLOCK_BITS : 0;
+	if (entropy_bits)
+		esdm_aux_credit(pool, entropy_bits, now_s);
+	esdm_aux_update_avail(pool);
+	mutex_w_unlock(&pool->lock);
 
 	/*
 	 * As the DRNG is newly seeded, maybe the need entropy flag can be
@@ -295,39 +875,32 @@ void esdm_pool_set_entropy(uint32_t entropy_bits)
 DSO_PUBLIC
 void esdm_pool_add_entropy(uint32_t entropy_bits)
 {
-	/* As esdm_pool_set_entropy(), this interface credits the first pool */
-	struct esdm_pool *pool = &esdm_pools[0];
-	bool has_state;
+	struct esdm_aux_pool *pool = &esdm_aux_pool;
+	uint64_t now_s;
+	bool credited;
 
 	/* Nothing changes, so nobody is to be notified either */
 	if (!entropy_bits)
 		return;
 
 	/*
-	 * Read and update the count under the pool lock, so that an
-	 * extraction in between does not have its bits credited once more.
-	 * esdm_get_aux_ent() is no base for that: it reports the count less
-	 * the oversampling of the pool, which would be lost with every credit.
-	 *
-	 * The credit is for the data the pool holds. A pool whose XDRBG has
-	 * no state - after esdm_reinit() or a failed XOF operation, until the
-	 * next insert - holds none: the data the caller means is gone. No
-	 * extraction would deliver such a credit, the source would report it
-	 * as available meanwhile, and the next insert, even one without
-	 * entropy, would have it handed out for its data.
+	 * An input hash emptied since - by esdm_reinit(), or closed into a
+	 * block - takes no credit: its data are gone or credited already.
 	 */
 	mutex_w_lock(&pool->lock);
-	has_state = esdm_xdrbg_seed_initialized(&pool->xdrbg);
-	if (has_state)
-		esdm_pool_add_entropy_pool(pool, entropy_bits,
-					   esdm_get_digestsize());
+	esdm_aux_drop_outdated_entropy(pool, &now_s);
+	credited = esdm_aux_credit(pool, entropy_bits, now_s);
+	esdm_aux_update_avail(pool);
 	mutex_w_unlock(&pool->lock);
 
-	if (!has_state) {
+	if (!credited) {
 		esdm_logger(
 			LOGGER_WARN, LOGGER_C_ES,
-			"Aux pool holds no data, %u bits of entropy not credited\n",
+			"Aux pool holds no data without credit, %u bits of entropy not credited\n",
 			entropy_bits);
+
+		/* Outdated entropy may have been dropped on the way */
+		esdm_shm_status_set_need_entropy();
 		return;
 	}
 
@@ -346,204 +919,40 @@ static void esdm_aux_reset(void)
 	esdm_pool_set_entropy(0);
 }
 
-/********************************** XDRBG *************************************/
-
-/* The additional input alpha of the pool @idx: its name and its index */
-static void esdm_aux_alpha(uint16_t idx,
-			   uint8_t alpha[ESDM_AUX_XDRBG_ALPHA_LEN])
-{
-	BUILD_BUG_ON(ESDM_AUX_XDRBG_ALPHA_LEN > ESDM_XDRBG_MAX_ALPHA);
-
-	memcpy(alpha, ESDM_AUX_XDRBG_ALPHA, sizeof(ESDM_AUX_XDRBG_ALPHA) - 1);
-	alpha[ESDM_AUX_XDRBG_ALPHA_LEN - 2] = (uint8_t)idx;
-	alpha[ESDM_AUX_XDRBG_ALPHA_LEN - 1] = (uint8_t)(idx >> 8);
-}
-
-/******************************** Insert data *********************************/
-
-/* Insert data into auxiliary pool: the XDRBG absorbs it as seed */
-static int esdm_aux_pool_insert_locked(struct esdm_pool *pool,
-				       const uint8_t *inbuf, size_t inbuflen,
-				       uint32_t entropy_bits)
-{
-	int ret = 0;
-
-	/*
-	 * There can never be more entropy than the size of the input buffer.
-	 * Guard against overflow for large inbuflen values.
-	 */
-	if (inbuflen > (UINT32_MAX >> 3))
-		entropy_bits = min_uint32(entropy_bits, UINT32_MAX);
-	else
-		entropy_bits =
-			min_uint32(entropy_bits, (uint32_t)(inbuflen << 3));
-
-	CKINT(esdm_xdrbg_insert(&pool->xdrbg, inbuf, inbuflen));
-
-	/*
-	 * Cap the available entropy to the size of the state of the XDRBG
-	 * compliant to SP800-90B section 3.1.5.1 table 1.
-	 */
-	esdm_pool_add_entropy_pool(pool, entropy_bits, esdm_get_digestsize());
-
-out:
-	if (ret) {
-		/*
-		 * The XDRBG discarded a torn state, and with it what the pool
-		 * was credited for - see esdm_aux_get_pool(). The next insert
-		 * initializes the pool for the seed of a new instantiation.
-		 */
-		esdm_pool_set_entropy_pool(pool, 0);
-	}
-	return ret;
-}
-
-static int esdm_pool_insert_aux_unlocked(struct esdm_pool *pool,
-					 const uint8_t *inbuf, size_t inbuflen,
-					 uint32_t entropy_bits)
-{
-	int ret;
-
-	mutex_w_lock(&pool->lock);
-	ret = esdm_aux_pool_insert_locked(pool, inbuf, inbuflen, entropy_bits);
-	mutex_w_unlock(&pool->lock);
-
-	return ret;
-}
-
-DSO_PUBLIC
-int esdm_pool_insert_aux(const uint8_t *inbuf, size_t inbuflen,
-			 uint32_t entropy_bits)
-{
-	size_t i, pool_with_max_entropy_capacity = 0;
-	uint32_t max_entropy_capacity = 0;
-	int ret;
-
-	/*
-	 * Shortcut: if there is no entropy in the provided data, mix it into
-	 * all pools just to stir all of them.
-	 */
-	if (!entropy_bits) {
-		for (i = 0; i < ESDM_NUM_AUX_POOLS; ++i) {
-			CKINT(esdm_pool_insert_aux_unlocked(
-				&esdm_pools[i], inbuf, inbuflen, entropy_bits));
-		}
-
-		/*
-		 * Return without any notifications as we did not add entropy or
-		 * change the entropy level.
-		 */
-		return 0;
-	}
-
-	/*
-	 * As of now, we don't do multi pool updates for security reasons, and
-	 * thus cap entropy to single pool capacity.
-	 */
-	if (entropy_bits > esdm_get_digestsize())
-		entropy_bits = esdm_get_digestsize();
-
-	/*
-	 * Now we want to find the pool to insert the entropy in. The applied
-	 * strategy is to find the pool that has the maximum amount of capacity
-	 * of yet unused entropy space or the pool that has sufficient capacity
-	 * to take our entropy.
-	 *
-	 * This approach shall ensure that we can store as much entropy of our
-	 * input block as possible.
-	 *
-	 * If all pools are full and do not have any capacity, the first pool
-	 * will receive the data.
-	 *
-	 * This strategy implies that we only insert the data into one pool
-	 * only. This may be considered inefficient (e.g. it may be nice to
-	 * spread the entropy over multiple pools if none of the existing pools
-	 * can take all entropy). But we deliberately do not apply this approach
-	 * as implementing it correctly without loosing entropy is not trivial.
-	 */
-	for (i = 0; i < ESDM_NUM_AUX_POOLS; ++i) {
-		/*
-		 * The room by the raw count, which the cap applies to: the
-		 * available entropy is less the oversampling, so a full pool
-		 * would look to have room and one holding little look empty.
-		 */
-		uint32_t count = min_uint32(
-			esdm_get_digestsize(),
-			atomic_read_u32(&esdm_pools[i].aux_entropy_bits));
-		uint32_t unused_ent = esdm_get_digestsize() - count;
-
-		/* Find the pool with the maximum capacity. */
-		if (max_entropy_capacity < unused_ent) {
-			max_entropy_capacity = unused_ent;
-			pool_with_max_entropy_capacity = i;
-		}
-
-		/* We found the pool that can already take all our entropy. */
-		if (entropy_bits < unused_ent)
-			break;
-	}
-
-	esdm_logger(
-		LOGGER_DEBUG, LOGGER_C_ES,
-		"Aux Pool %zu selected to insert %zu bytes of data with %u bits of entropy\n",
-		pool_with_max_entropy_capacity, inbuflen, entropy_bits);
-
-	/* Insert the buffer with the entropy into the selected entropy pool. */
-	CKINT(esdm_pool_insert_aux_unlocked(
-		&esdm_pools[pool_with_max_entropy_capacity], inbuf, inbuflen,
-		entropy_bits));
-
-	/*
-	 * As the DRNG is newly seeded, maybe the need entropy flag can be
-	 * unset?
-	 */
-	esdm_shm_status_set_need_entropy();
-
-	/* notify others about newly added entropy */
-	esdm_es_add_entropy();
-
-out:
-	/*
-	 * A failed insert discarded the state of a pool and with it the
-	 * entropy the pool was credited with: publish the need that may have
-	 * arisen, which nothing else does before the next operation.
-	 */
-	if (ret)
-		esdm_shm_status_set_need_entropy();
-	return ret;
-}
-
 /************************* Get data from entropy pool *************************/
 
 /*
- * Get auxiliary entropy pool and its entropy content for seed buffer.
- * Caller must hold esdm_pool.pool->lock.
- * @outbuf: buffer to store data in with size requested_bits
- * @requested_bits: Requested amount of entropy
- * @return: amount of entropy in outbuf in bits.
+ * Generate the output of the pool for the seed buffer. The caller holds the
+ * lock of the pool.
+ *
+ * The output is generated in chunks of at most 256 bits, the security
+ * strength of the XDRBG: FIPS 140-3 IG D.K resolution 5 allows a DRBG that
+ * serves as conditioning component no more output per reseed. Per chunk:
+ *
+ * 1. take as many bytes from the blocks as the chunk is long,
+ * 2. insert them into the XDRBG,
+ * 3. let the XDRBG reseed and generate the chunk.
+ *
+ * The chunk is credited with the entropy of the bytes of step 1. With the
+ * blocks depleted it is generated all the same, with less or no credit: the
+ * XDRBG also holds data inserted without entropy, which shall stir the DRNG.
+ *
+ * @outbuf: buffer of @requested_bits bits for the output
+ * @requested_bits: amount of entropy and of output requested
+ * @return: entropy of the output in bits. 0 with a wiped @outbuf if the
+ *	    XDRBG failed; the bits taken from the blocks until then are lost.
  */
-static uint32_t esdm_aux_get_pool(struct esdm_pool *pool, uint8_t *outbuf,
+static uint32_t esdm_aux_get_pool(struct esdm_aux_pool *pool, uint8_t *outbuf,
 				  uint32_t requested_bits)
 {
-	uint8_t alpha[ESDM_AUX_XDRBG_ALPHA_LEN];
-	uint32_t collected_ent_bits, returned_ent_bits = 0, block_ent_bits,
-				     unused_bits, digestsize_bits, block_bits,
-				     block_bits_osr, done_bits;
-#ifndef ESDM_AUX_INPUT_HAS_FULL_ENTROPY
-	/*
-	 * Read once: force_fips may switch it meanwhile, and a discount less
-	 * than the oversampling taken would credit more than the output holds.
-	 */
-	const uint32_t osr_bits = esdm_compress_osr();
-#endif
-
-	if (!esdm_xdrbg_seed_initialized(&pool->xdrbg))
-		return 0;
-
-	digestsize_bits = esdm_get_digestsize();
+	static const uint8_t alpha[] = ESDM_AUX_XDRBG_ALPHA;
+	uint8_t seed[ESDM_XDRBG_SECURITY_STRENGTH_BITS >> 3];
+	uint32_t out_bytes, done, chunk_bytes, seed_bytes, seed_ent_bits;
+	uint32_t returned_ent_bits = 0;
+	int ret;
 
 	/* Cap to maximum entropy that can ever be generated with the XDRBG */
-	esdm_cap_requested(digestsize_bits, requested_bits);
+	esdm_cap_requested(esdm_get_digestsize(), requested_bits);
 
 	/*
 	 * Never more than fits into the caller's output buffer (struct
@@ -551,181 +960,55 @@ static uint32_t esdm_aux_get_pool(struct esdm_pool *pool, uint8_t *outbuf,
 	 */
 	requested_bits =
 		min_uint32(requested_bits, ESDM_DRNG_INIT_SEED_SIZE_BITS);
+	out_bytes = requested_bits >> 3;
 
-	esdm_aux_alpha(pool->idx, alpha);
+	BUILD_BUG_ON(sizeof(alpha) - 1 > ESDM_XDRBG_MAX_ALPHA);
 
-	/*
-	 * The output is generated in blocks of at most the security strength
-	 * of the XDRBG, each one by a reseed and a generate of its own - the
-	 * limit of FIPS 140-3 IG D.K resolutions 5 and 19 for the output of a
-	 * DRBG as conditioning component. A request above the security
-	 * strength - the seed of a build with the SP800-90C oversampling -
-	 * takes a second block, and each block is credited with the entropy
-	 * collected for it, less the oversampling of its own: see
-	 * esdm_aux_extractable().
-	 */
-	for (done_bits = 0; done_bits < requested_bits;
-	     done_bits += block_bits) {
-		block_bits = min_uint32(requested_bits - done_bits,
-					ESDM_XDRBG_SECURITY_STRENGTH_BITS);
-#ifdef ESDM_AUX_INPUT_HAS_FULL_ENTROPY
-		block_bits_osr = block_bits;
-#else
-		block_bits_osr = block_bits + osr_bits;
-#endif
+	for (done = 0; done < out_bytes; done += chunk_bytes) {
+		chunk_bytes = min_uint32(out_bytes - done, sizeof(seed));
 
-		/*
-		 * Cap entropy with entropy counter from aux pool and the used
-		 * digest
-		 */
-		collected_ent_bits = min_uint32(
-			digestsize_bits,
-			(uint32_t)atomic_exchange(&pool->aux_entropy_bits, 0));
-		unused_bits = 0;
+		/* Step 1 */
+		seed_bytes = esdm_aux_blocks_take(pool, seed, chunk_bytes,
+						  &seed_ent_bits);
 
-		/* We collected too much entropy and put the overflow back */
-		if (collected_ent_bits > block_bits_osr) {
-			/* Amount of bits we collected too much */
-			unused_bits = collected_ent_bits - block_bits_osr;
-			/* Put entropy back */
-			atomic_fetch_add(&pool->aux_entropy_bits,
-					 (int)unused_bits);
-			/* Fix collected entropy */
-			collected_ent_bits = block_bits_osr;
-		}
+		/* Step 2 - with no bytes it only gives the XDRBG a state */
+		ret = esdm_xdrbg_insert(&pool->xdrbg, seed, seed_bytes);
+		memset_secure(seed, 0, sizeof(seed));
 
-		/* Apply oversampling: discount requested oversampling rate */
-#ifdef ESDM_AUX_INPUT_HAS_FULL_ENTROPY
-		block_ent_bits = collected_ent_bits;
-#else
-		block_ent_bits = (collected_ent_bits >= osr_bits) ?
-					 (collected_ent_bits - osr_bits) :
-					 0;
-#endif
+		/* Step 3 */
+		if (!ret)
+			ret = esdm_xdrbg_extract(&pool->xdrbg, alpha,
+						 sizeof(alpha) - 1,
+						 outbuf + done, chunk_bytes);
 
-		esdm_logger(
-			LOGGER_DEBUG, LOGGER_C_ES,
-			"obtained %u bits by collecting %u bits of entropy from aux pool, %u bits of entropy remaining\n",
-			block_ent_bits, collected_ent_bits, unused_bits);
-
-		if (esdm_xdrbg_extract(&pool->xdrbg, alpha, sizeof(alpha),
-				       outbuf + (done_bits >> 3),
-				       block_bits >> 3)) {
-			/*
-			 * The XDRBG failed part way and discarded its state:
-			 * the next insert initializes the pool for the seed of
-			 * a new instantiation rather than continuing on a torn
-			 * state.
-			 *
-			 * That instantiation discards everything the pool has
-			 * absorbed, so the entropy it was credited with is gone
-			 * with it - the bits drained above as well as the
-			 * overflow put back. Clear the counter (the caller
-			 * holds pool->lock, so this is the only writer): giving
-			 * the drained bits back would credit the next
-			 * extraction with entropy of data that never reaches
-			 * it, and the source would report it as available
-			 * meanwhile. The blocks generated before are part of
-			 * an output that is not delivered: wiped as well.
-			 */
-			esdm_pool_set_entropy_pool(pool, 0);
-			memset_secure(outbuf, 0, requested_bits >> 3);
+		if (ret) {
+			/* Other blocks and the input hash keep their credit */
+			memset_secure(outbuf, 0, out_bytes);
 			return 0;
 		}
 
-		returned_ent_bits += block_ent_bits;
+		esdm_logger(
+			LOGGER_DEBUG, LOGGER_C_ES,
+			"obtained %u bits of entropy from the blocks of the aux pool, %u bits remaining\n",
+			seed_ent_bits, pool->blocks_ent_bits);
+
+		returned_ent_bits += seed_ent_bits;
 	}
 
-	/*
-	 * The output is not truncated to the entropy collected, as the aux pool
-	 * may contain data that is not credited with entropy, but we want to
-	 * use them to stir the DRNG state.
-	 */
 	return returned_ent_bits;
 }
 
 static void esdm_aux_get_backtrack(struct entropy_es *eb_es,
 				   uint32_t requested_bits)
 {
-	size_t i, pool_with_max_entropy = 0;
-	uint32_t max_entropy = 0;
-	bool locked_pool = false;
-	/*
-	 * Evaluate the entropy threshold once up front. esdm_compress_osr()
-	 * depends on the runtime-writable force_fips flag; recomputing it per
-	 * iteration would let a concurrent flip change which pool satisfies the
-	 * break condition mid-loop, so we could break holding one pool's lock
-	 * while unlocking a different one afterwards (unlock of an unowned
-	 * mutex plus a permanently leaked lock).
-	 */
-#ifdef ESDM_AUX_INPUT_HAS_FULL_ENTROPY
-	const uint32_t entropy_threshold = requested_bits;
-#else
-	const uint32_t entropy_threshold = requested_bits + esdm_compress_osr();
-#endif
+	struct esdm_aux_pool *pool = &esdm_aux_pool;
+	uint64_t now_s;
 
-	/*
-	 * Now we want to find the pool to extract the entropy from. The applied
-	 * strategy is to find the pool that has the maximum amount of entropy
-	 * or the pool that has sufficient entropy to satisfy the request.
-	 *
-	 * Yet, we are only pulling data from one entropy pool (and do not)
-	 * compress the data from multiple pools to satisfy the requested
-	 * entropy. This approach currently is taken for efficiency reasons, but
-	 * can easily be revised in the future.
-	 *
-	 * If all pools are empty and do not have any entropy, the first pool
-	 * will be used for the request and let the actual extraction function
-	 * handle the situation where there is no entropy.
-	 */
-	for (i = 0; i < ESDM_NUM_AUX_POOLS; ++i) {
-		/*
-		 * Lookup, extraction and backtracking are atomic for a pool
-		 * that satisfies the request: its lock is kept. The pool with
-		 * the most entropy is locked again below and may have changed
-		 * in between - its extraction credits what it finds, never
-		 * more.
-		 */
-		mutex_w_lock(&esdm_pools[i].lock);
-
-		uint32_t avail_ent =
-			esdm_aux_avail_entropy_pool(&esdm_pools[i]);
-
-		/* Find the maximum entropy */
-		if (max_entropy < avail_ent) {
-			max_entropy = avail_ent;
-			pool_with_max_entropy = i;
-		}
-
-		/*
-		 * We found the pool that can already provide all our entropy
-		 * needs (including the discount for the OSR), take it.
-		 */
-		if (entropy_threshold <= max_entropy) {
-			locked_pool = true;
-			break;
-		}
-
-		mutex_w_unlock(&esdm_pools[i].lock);
-	}
-
-	if (!locked_pool)
-		mutex_w_lock(&esdm_pools[pool_with_max_entropy].lock);
-
-	/* Now we have the pool that we want to extract data from. */
-	esdm_logger(LOGGER_DEBUG, LOGGER_C_ES,
-		    "Aux Pool %zu selected to obtain data\n",
-		    pool_with_max_entropy);
-
-	eb_es->e_bits = esdm_aux_get_pool(&esdm_pools[pool_with_max_entropy],
-					  eb_es->e, requested_bits);
-
-	mutex_w_unlock(&esdm_pools[pool_with_max_entropy].lock);
-}
-
-static uint32_t esdm_aux_max_entropy(void)
-{
-	return esdm_aux_extractable(esdm_get_digestsize()) * ESDM_NUM_AUX_POOLS;
+	mutex_w_lock(&pool->lock);
+	esdm_aux_drop_outdated_entropy(pool, &now_s);
+	eb_es->e_bits = esdm_aux_get_pool(pool, eb_es->e, requested_bits);
+	esdm_aux_update_avail(pool);
+	mutex_w_unlock(&pool->lock);
 }
 
 static void esdm_aux_es_state_json(char *buf, size_t buflen)
@@ -745,8 +1028,15 @@ static void esdm_aux_es_state_json(char *buf, size_t buflen)
 			obj, "maximum_entropy",
 			json_object_new_int64(esdm_aux_max_entropy()));
 		json_object_object_add(
-			obj, "pools",
-			json_object_new_int64(ESDM_NUM_AUX_POOLS));
+			obj, "input_hash",
+			json_object_new_string(
+				esdm_default_hash_cb->hash_name()));
+		json_object_object_add(obj, "blocks",
+				       json_object_new_int64(ESDM_AUX_BLOCKS));
+		json_object_object_add(
+			obj, "block_max_age",
+			json_object_new_int64(
+				atomic_load(&esdm_aux_block_max_age)));
 		json_object_object_add(
 			obj, "write_wakeup_threshold",
 			json_object_new_int64(esdm_write_wakeup_bits));
@@ -766,37 +1056,42 @@ static bool esdm_aux_active(void)
 /*
  * The auxiliary pool holds no noise source of its own: what it is, is the
  * conditioning component every other source is compressed into - whose
- * known-answer test is part of the self test of the crypto, see
- * esdm_xdrbg_selftest().
+ * known-answer tests are part of the self test of the crypto, see
+ * esdm_xdrbg_selftest() and the one of the hash.
  */
 static int esdm_aux_selftest(void)
 {
-	unsigned int i;
+	struct esdm_aux_pool *pool = &esdm_aux_pool;
+	bool has_ctx;
 
 	BUILD_BUG_ON((ESDM_XDRBG_V_SIZE << 3) <
 		     ESDM_DRNG_SECURITY_STRENGTH_BITS);
 
-	for (i = 0; i < ESDM_NUM_AUX_POOLS; i++) {
-		struct esdm_pool *pool = &esdm_pools[i];
-		bool has_xof;
+	/* Under the lock: esdm_aux_init() replaces the contexts under it */
+	if (pool->lock_initialized)
+		mutex_w_lock(&pool->lock);
+	has_ctx = pool->xdrbg.xof && pool->hash;
+	if (pool->lock_initialized)
+		mutex_w_unlock(&pool->lock);
 
-		/*
-		 * Under the lock, briefly: esdm_aux_init() in esdm_reinit()
-		 * replaces the context under it, NULL in between.
-		 */
-		if (pool->lock_initialized)
-			mutex_w_lock(&pool->lock);
-		has_xof = !!pool->xdrbg.xof;
-		if (pool->lock_initialized)
-			mutex_w_unlock(&pool->lock);
-
-		if (!has_xof) {
-			esdm_logger(LOGGER_ERR, LOGGER_C_ES,
-				    "Auxiliary ES: pool %u has no XDRBG\n", i);
-			return -EFAULT;
-		}
+	if (!has_ctx) {
+		esdm_logger(LOGGER_ERR, LOGGER_C_ES,
+			    "Auxiliary ES: no XDRBG or no input hash\n");
+		return -EFAULT;
 	}
 
+	return 0;
+}
+
+/*
+ * Round of the ES monitor: entropy becomes outdated by time alone. Evaluating
+ * the need for entropy drops it (esdm_aux_avail_entropy()) and publishes the
+ * need to the writers. Without the monitor - libesdm without
+ * esdm_init_monitor() - the next operation on the pool does so.
+ */
+static int esdm_aux_monitor(void)
+{
+	esdm_shm_status_set_need_entropy();
 	return 0;
 }
 
@@ -804,7 +1099,7 @@ struct esdm_es_cb esdm_es_aux = {
 	.name = "Auxiliary",
 	.init = esdm_aux_init,
 	.fini = esdm_aux_fini,
-	.monitor_es = NULL,
+	.monitor_es = esdm_aux_monitor,
 	.get_ent = esdm_aux_get_backtrack,
 	.curr_entropy = esdm_aux_avail_entropy,
 	.max_entropy = esdm_aux_max_entropy,

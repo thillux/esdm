@@ -64,4 +64,7 @@ static inline uint32_t esdm_get_seed_entropy_osr(bool do_full_init,
 	return requested_bits;
 }
 
+/* Override the build option aux-block-max-age: seconds, at least one */
+void esdm_aux_block_max_age_set(uint32_t seconds);
+
 #endif /* _ESDM_ES_AUX_H */
