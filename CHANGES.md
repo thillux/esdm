@@ -128,7 +128,7 @@ entropy sources is removed, as a DRG.3 can only be seeded from an NTG.1:
 NTG.1 is reached only through the Jitter RNG in its own NTG.1 mode
 (es_jent_ntg1 with jitterentropy >= 3.7.0), which has to deliver 240 bits
 of entropy, added up over the collections of one seeding, to the initial
-seeding of a DRNG
+seeding of a DRNG. es_jent_ntg1 requires es_jent_entropy_rate=256
 
 * Entropy sources: no entropy is buffered ahead of a request, the auxiliary
 pool aside. The block buffer of the Jitter RNG is gone with
@@ -139,7 +139,9 @@ collectors (build option, esdm-server --es_jent_instances 1 to 64; by default
 otherwise) serve the seedings of the DRNGs side by side. With jitterentropy
 >= 3.8.0 the known-answer tests of its conditioning component run for every
 collector. A seeding reads the entropy sources in parallel on a system with
-more than one CPU (build option es_parallel_fetch, enabled by default)
+more than one CPU (build option es_parallel_fetch, enabled by default). The
+build option es_jent_osr accepts 3 to 20, the range of jitterentropy, instead
+of 3 to 256
 
 * Kernel Jitter RNG entropy source: the kernel crypto API RNG it reads is
 configurable (build option es_jent_kernel_name, esdm-server
