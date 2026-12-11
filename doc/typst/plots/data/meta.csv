@@ -1,0 +1,7 @@
+name,title,max,q1,median,mean,q3,ystep,ycount,ylabelevery,sub1,sub2
+kvm-ebpf-irq-flood,eBPF Interrupts: Raw Time Deltas,255,64,128,127.65,192,0.001,6,1,"Min: 0 - 1st Qu: 64 - Median: 128 - Mean: 127.65","3rd Qu: 192 - Max: 255 - Sigma: 73.85 - Var Coeff: 0.578567"
+kvm-ebpf-sched-idle,eBPF Scheduler Events: Raw Time Deltas,255,63,127,127.55,192,0.001,6,1,"Min: 0 - 1st Qu: 63 - Median: 127 - Mean: 127.55","3rd Qu: 192 - Max: 255 - Sigma: 73.95 - Var Coeff: 0.579782"
+kvm-ebpf-sched-switch,eBPF Scheduler Events: Raw Time Deltas,255,70,139,133.25,196,0.001,7,1,"Min: 0 - 1st Qu: 70 - Median: 139 - Mean: 133.25","3rd Qu: 196 - Max: 255 - Sigma: 73.47 - Var Coeff: 0.551375"
+kvm-kmod-irq-flood,Interrupts: Raw Time Deltas,255,64,128,127.51,191,0.001,6,1,"Min: 0 - 1st Qu: 64 - Median: 128 - Mean: 127.51","3rd Qu: 191 - Max: 255 - Sigma: 73.89 - Var Coeff: 0.579508"
+kvm-kmod-sched-idle,Scheduler Events: Raw Time Deltas,255,64,127.5,127.49,192,0.001,6,1,"Min: 0 - 1st Qu: 64 - Median: 127.5 - Mean: 127.49","3rd Qu: 192 - Max: 255 - Sigma: 73.90 - Var Coeff: 0.579637"
+kvm-kmod-sched-switch,Scheduler Events: Raw Time Deltas,255,65,123,123.94,181,0.001,7,1,"Min: 0 - 1st Qu: 65 - Median: 123 - Mean: 123.94","3rd Qu: 181 - Max: 255 - Sigma: 70.64 - Var Coeff: 0.569929"
