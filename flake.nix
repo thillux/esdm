@@ -1293,6 +1293,29 @@
             name: kernel: lib.nameValuePair "cdev_${name}" (mkEsdmCdevCheck kernel)
           ) stockKernels
           // {
+            # The TLA+ models of tests/tla, model checked with TLC by
+            # tests/tla/check.py, without the configurations marked slow.
+            tla =
+              pkgs.runCommand "esdm-tla"
+                {
+                  nativeBuildInputs = [
+                    pkgs.python3
+                    pkgs.tlaplus18
+                  ];
+                  src = ./tests/tla;
+                }
+                ''
+                  export HOME=$TMPDIR
+                  w=''${NIX_BUILD_CORES:-0}
+                  [ "$w" -gt 0 ] || w=auto
+                  TLC_WORKERS=$w python3 $src/check.py >check.log 2>&1 || {
+                    cat check.log
+                    exit 1
+                  }
+                  cat check.log
+                  install -Dm644 check.log $out/check.log
+                '';
+
             # Only for the rolling kernel - see mkEbpfRawCheck on why this is
             # not instantiated per kernel version.
             ebpf_raw = mkEbpfRawCheck stockKernels.latest;
@@ -2504,6 +2527,15 @@
           doc = pkgs.mkShell {
             packages = docTools ++ docDiffTools;
             shellHook = docFontEnv;
+          };
+
+          # pcal and tlc of the check tla, for tests/tla/check.py:
+          #   nix develop .#tla
+          tla = pkgs.mkShell {
+            packages = [
+              pkgs.python3
+              pkgs.tlaplus18
+            ];
           };
         };
 
